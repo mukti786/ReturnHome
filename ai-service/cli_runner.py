@@ -187,6 +187,10 @@ def cmd_process_frame(args):
     print(json.dumps({
         "success": True,
         "faces_detected": len(faces),
+        "detected_faces": [
+            {"bounding_box": face["box"], "confidence": face["confidence"]}
+            for face in faces
+        ],
         "matches_found": len(matched_events),
         "candidate_matches": matched_events
     }))

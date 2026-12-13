@@ -514,6 +514,10 @@ async def process_frame(
     return {
         "success": True,
         "faces_detected": len(faces),
+        "detected_faces": [
+            {"bounding_box": face["box"], "confidence": face["confidence"]}
+            for face in faces
+        ],
         "matches_found": len(matched_events),
         "candidate_matches": matched_events,
         "disclaimer": "Experimental generic image-feature similarities are unverified candidate leads, not face-recognition results or confirmed identities."

@@ -39,6 +39,11 @@ export interface CandidateMatchResult {
   notes: string;
 }
 
+export interface DetectedFaceResult {
+  boundingBox: { x: number; y: number; width: number; height: number };
+  confidence: number;
+}
+
 export class AIService {
   /**
    * Checks if FastAPI AI microservice is responsive
@@ -124,7 +129,7 @@ export class AIService {
     cameraName: string = 'Live Investigator Station',
     cameraLocation: string = 'Command Center',
     threshold: number = 0.65
-  ): Promise<{ facesDetected: number; candidateMatches: CandidateMatchResult[] }> {
+  ): Promise<{ facesDetected: number; detectedFaces: DetectedFaceResult[]; candidateMatches: CandidateMatchResult[] }> {
     const isOnline = await this.isServiceOnline();
 
     if (isOnline) {
@@ -146,11 +151,15 @@ export class AIService {
 
         if (res.ok) {
           const data: any = await res.json();
-          if (!Array.isArray(data.candidate_matches) || !Number.isInteger(data.faces_detected)) {
+          if (!Array.isArray(data.candidate_matches) || !Array.isArray(data.detected_faces) || !Number.isInteger(data.faces_detected)) {
             throw new Error('AI service returned an invalid frame analysis response.');
           }
           return {
             facesDetected: data.faces_detected,
+            detectedFaces: data.detected_faces.map((face: any) => ({
+              boundingBox: face.bounding_box,
+              confidence: face.confidence,
+            })),
             candidateMatches: data.candidate_matches,
           };
         }
@@ -182,6 +191,10 @@ export class AIService {
       const parsed = JSON.parse(stdout.trim());
       return {
         facesDetected: parsed.faces_detected || 0,
+        detectedFaces: (parsed.detected_faces || []).map((face: any) => ({
+          boundingBox: face.bounding_box,
+          confidence: face.confidence,
+        })),
         candidateMatches: parsed.candidate_matches || []
       };
     } catch (cliErr: any) {

@@ -11,15 +11,22 @@ import BrandDisclaimer from '../components/branding/BrandDisclaimer';
 import { apiService } from '../services/api';
 import { CameraFeed, CandidateMatch } from '../types';
 
-interface DetectionBox {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  label: string;
+interface DetectedFace {
+  boundingBox: { x: number; y: number; width: number; height: number };
   confidence: number;
-  similarity?: number;
-  tier?: string;
+}
+
+type CandidateMatchWithBox = CandidateMatch & {
+  boundingBox?: { x: number; y: number; width: number; height: number };
+};
+
+interface CameraStreamResult {
+  requestId?: string;
+  success: boolean;
+  error?: string;
+  facesDetected?: number;
+  detectedFaces?: DetectedFace[];
+  candidateMatches?: CandidateMatchWithBox[];
 }
 
 export const LiveCameraPage: React.FC = () => {
@@ -27,9 +34,9 @@ export const LiveCameraPage: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [hasPermission, setHasPermission] = useState<boolean | null>(null);
+  const [cameraStatus, setCameraStatus] = useState<'Initializing' | 'Active' | 'Stopped'>('Stopped');
   const [permissionError, setPermissionError] = useState('');
+  const [detectionError, setDetectionError] = useState('');
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
 
@@ -43,13 +50,25 @@ export const LiveCameraPage: React.FC = () => {
   const [socketConnected, setSocketConnected] = useState(false);
   const [processingStatus, setProcessingStatus] = useState<'idle' | 'analyzing' | 'matched'>('idle');
   const [facesDetectedCount, setFacesDetectedCount] = useState<number>(0);
+  const [hasFrameResult, setHasFrameResult] = useState(false);
   const [fpsCount, setFpsCount] = useState<number>(0);
-  const [liveDetections, setLiveDetections] = useState<CandidateMatch[]>([]);
   const [recentDetectionsLog, setRecentDetectionsLog] = useState<any[]>([]);
 
   const socketRef = useRef<Socket | null>(null);
-  const streamIntervalRef = useRef<number | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const cameraRequestRef = useRef(0);
+  const cameraStartingRef = useRef(false);
+  const mountedRef = useRef(false);
+  const frameInFlightRef = useRef(false);
+  const frameTimeoutRef = useRef<number | null>(null);
+  const requestSequenceRef = useRef(0);
+  const activeRequestIdRef = useRef<string | null>(null);
+  const lastFrameSizeRef = useRef({ width: 0, height: 0 });
+  const latestFacesRef = useRef<DetectedFace[]>([]);
+  const latestMatchesRef = useRef<CandidateMatchWithBox[]>([]);
+  const overlayResizeObserverRef = useRef<ResizeObserver | null>(null);
   const frameCounterRef = useRef<number>(0);
+  const isStreaming = cameraStatus === 'Active';
 
   // Fetch registered cameras
   useEffect(() => {
@@ -81,33 +100,56 @@ export const LiveCameraPage: React.FC = () => {
 
     socket.on('connect', () => {
       setSocketConnected(true);
+      setDetectionError('');
     });
 
     socket.on('disconnect', () => {
       setSocketConnected(false);
+      activeRequestIdRef.current = null;
+      frameInFlightRef.current = false;
+      if (frameTimeoutRef.current !== null) {
+        window.clearTimeout(frameTimeoutRef.current);
+        frameTimeoutRef.current = null;
+      }
+      setProcessingStatus('idle');
+      setDetectionError('Connection to the analysis service was lost. Reconnecting…');
     });
 
-    socket.on('camera:stream_result', (data: any) => {
-      setProcessingStatus('idle');
-      if (data.success) {
-        setFacesDetectedCount(data.facesDetected || 0);
+    socket.on('camera:stream_result', (data: CameraStreamResult) => {
+      if (!data.requestId || data.requestId !== activeRequestIdRef.current) return;
+      activeRequestIdRef.current = null;
+      frameInFlightRef.current = false;
+      if (frameTimeoutRef.current !== null) {
+        window.clearTimeout(frameTimeoutRef.current);
+        frameTimeoutRef.current = null;
+      }
 
-        if (data.candidateMatches?.length > 0) {
-          setProcessingStatus('matched');
-          setLiveDetections(data.candidateMatches);
-          setRecentDetectionsLog(prev => {
-            const combined = [...data.candidateMatches, ...prev];
-            // Deduplicate by matchId
-            const map = new Map();
-            for (const item of combined) {
-              if (!map.has(item.matchId)) map.set(item.matchId, item);
-            }
-            return Array.from(map.values()).slice(0, 10);
-          });
-        }
+      if (!data.success) {
+        setProcessingStatus('idle');
+        setDetectionError(data.error || 'Frame analysis failed. Check the AI service and try again.');
+        return;
+      }
 
-        // Draw bounding boxes on canvas
-        drawBoundingBoxes(data.candidateMatches || [], data.facesDetected || 0);
+      setDetectionError('');
+      const faces = data.detectedFaces || [];
+      const matches = data.candidateMatches || [];
+      setHasFrameResult(true);
+      setFacesDetectedCount(data.facesDetected || 0);
+      setProcessingStatus(matches.length > 0 ? 'matched' : 'idle');
+      latestFacesRef.current = faces;
+      latestMatchesRef.current = matches;
+      drawBoundingBoxes(faces, matches);
+
+      if (matches.length > 0) {
+        setRecentDetectionsLog(prev => {
+          const combined = [...matches, ...prev];
+          const map = new Map<string, CandidateMatchWithBox>();
+          for (const item of combined) {
+            const key = (item as any).matchId || `${item.caseId}-${item.timestamp}`;
+            if (!map.has(key)) map.set(key, item);
+          }
+          return Array.from(map.values()).slice(0, 10);
+        });
       }
     });
 
@@ -120,7 +162,10 @@ export const LiveCameraPage: React.FC = () => {
     });
 
     return () => {
+      socket.off('camera:stream_result');
+      socket.off('detection:new');
       socket.disconnect();
+      socketRef.current = null;
     };
   }, []);
 
@@ -133,53 +178,82 @@ export const LiveCameraPage: React.FC = () => {
       if (videoDevs.length > 0 && !selectedDeviceId) {
         setSelectedDeviceId(videoDevs[0].deviceId);
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      setPermissionError(err instanceof Error ? `Camera started, but device details could not be loaded: ${err.message}` : 'Camera started, but device details could not be loaded.');
     }
   }, [selectedDeviceId]);
 
   // Request Camera Access and Start Stream
   const startCamera = async () => {
+    if (cameraStartingRef.current || streamRef.current) return;
+    cameraStartingRef.current = true;
+    const requestId = ++cameraRequestRef.current;
+    setCameraStatus('Initializing');
+    setHasFrameResult(false);
     setPermissionError('');
+    setDetectionError('');
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('This browser does not support webcam access. Use a current browser over HTTPS or localhost.');
+      }
       const constraints: MediaStreamConstraints = {
         video: selectedDeviceId ? { deviceId: { exact: selectedDeviceId } } : true,
         audio: false
       };
 
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      setHasPermission(true);
+      if (!mountedRef.current || requestId !== cameraRequestRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      streamRef.current = stream;
 
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
+      if (!videoRef.current) throw new Error('The camera preview is not ready. Please try again.');
+      videoRef.current.srcObject = stream;
+      await videoRef.current.play();
+      if (!mountedRef.current || requestId !== cameraRequestRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
       }
 
-      setIsStreaming(true);
+      setCameraStatus('Active');
+      stream.getVideoTracks().forEach(track => track.addEventListener('ended', () => {
+        setPermissionError('The camera stream ended. Check the camera connection and restart the stream.');
+        stopCamera();
+      }, { once: true }));
       await updateDeviceList();
-
-      // Begin periodic frame extraction (1 frame per 1.5 seconds)
-      startFrameStreaming();
-    } catch (err: any) {
-      setHasPermission(false);
-      setPermissionError(err.name === 'NotAllowedError'
-        ? 'Camera permission was denied. Please allow camera access in your browser settings.'
-        : `Could not access camera: ${err.message}`
-      );
-      setIsStreaming(false);
+    } catch (err) {
+      if (!mountedRef.current || requestId !== cameraRequestRef.current) return;
+      const name = err instanceof DOMException ? err.name : '';
+      const message = name === 'NotAllowedError' || name === 'SecurityError'
+        ? 'Camera permission was denied. Allow camera access in your browser settings and try again.'
+        : name === 'NotFoundError' || name === 'DevicesNotFoundError'
+          ? 'No camera is available. Connect a webcam and try again.'
+          : name === 'NotReadableError' || name === 'TrackStartError'
+            ? 'The camera is unavailable or being used by another app. Close other camera apps and try again.'
+            : err instanceof Error ? err.message : 'The camera could not be initialized. Please try again.';
+      setPermissionError(message);
+      stopCamera();
+    } finally {
+      cameraStartingRef.current = false;
     }
   };
 
   // Stop Camera Stream
   const stopCamera = () => {
-    if (streamIntervalRef.current) {
-      window.clearInterval(streamIntervalRef.current);
-      streamIntervalRef.current = null;
+    cameraRequestRef.current += 1;
+    activeRequestIdRef.current = null;
+    frameInFlightRef.current = false;
+    if (frameTimeoutRef.current !== null) {
+      window.clearTimeout(frameTimeoutRef.current);
+      frameTimeoutRef.current = null;
     }
-
-    if (videoRef.current && videoRef.current.srcObject) {
-      const stream = videoRef.current.srcObject as MediaStream;
+    const stream = streamRef.current;
+    streamRef.current = null;
+    if (stream) {
       stream.getTracks().forEach(track => track.stop());
+    }
+    if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
 
@@ -189,15 +263,16 @@ export const LiveCameraPage: React.FC = () => {
       if (ctx) ctx.clearRect(0, 0, overlayCanvasRef.current.width, overlayCanvasRef.current.height);
     }
 
-    setIsStreaming(false);
+    setCameraStatus('Stopped');
     setProcessingStatus('idle');
-    setLiveDetections([]);
     setFacesDetectedCount(0);
+    setHasFrameResult(false);
   };
 
   // Capture frame from video element and emit via WebSocket
   const captureAndSendFrame = useCallback(() => {
     if (!videoRef.current || !canvasRef.current || !socketRef.current) return;
+    if (frameInFlightRef.current || socketRef.current.disconnected) return;
     const video = videoRef.current;
     if (video.videoWidth === 0 || video.videoHeight === 0) return;
 
@@ -211,89 +286,115 @@ export const LiveCameraPage: React.FC = () => {
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const frameBase64 = canvas.toDataURL('image/jpeg', 0.85);
 
+    const requestId = `camera-frame-${++requestSequenceRef.current}`;
+    frameInFlightRef.current = true;
+    activeRequestIdRef.current = requestId;
+    lastFrameSizeRef.current = { width: canvas.width, height: canvas.height };
     setProcessingStatus('analyzing');
     frameCounterRef.current += 1;
 
     socketRef.current.emit('camera:stream_frame', {
+      requestId,
       frameBase64,
       cameraId: selectedCameraId,
       cameraName: registeredCameras.find(c => c.cameraId === selectedCameraId)?.name || 'Browser Live Stream',
       cameraLocation: customLocation,
       threshold: detectionThreshold
     });
+    frameTimeoutRef.current = window.setTimeout(() => {
+      if (activeRequestIdRef.current !== requestId) return;
+      activeRequestIdRef.current = null;
+      frameInFlightRef.current = false;
+      frameTimeoutRef.current = null;
+      setProcessingStatus('idle');
+      setDetectionError('Frame analysis timed out. Check the server connection; scanning will retry.');
+    }, 15000);
   }, [selectedCameraId, customLocation, detectionThreshold, registeredCameras]);
 
-  // Periodic frame streaming
-  const startFrameStreaming = useCallback(() => {
-    if (streamIntervalRef.current) clearInterval(streamIntervalRef.current);
-
-    // Send a frame every 1200ms
-    streamIntervalRef.current = window.setInterval(() => {
-      captureAndSendFrame();
-    }, 1200);
-
-    // Calculate FPS
+  useEffect(() => {
+    if (!isStreaming) return;
+    const frameTimer = window.setInterval(captureAndSendFrame, 750);
     const fpsTimer = window.setInterval(() => {
       setFpsCount(frameCounterRef.current);
       frameCounterRef.current = 0;
     }, 1000);
-
     return () => {
-      clearInterval(fpsTimer);
+      window.clearInterval(frameTimer);
+      window.clearInterval(fpsTimer);
     };
-  }, [captureAndSendFrame]);
+  }, [captureAndSendFrame, isStreaming]);
 
-  // Draw bounding boxes on the overlay canvas
-  const drawBoundingBoxes = (matches: any[], faceCount: number) => {
+  // Draw all detected faces, with an explicit suggestion label for candidate matches.
+  const drawBoundingBoxes = (faces: DetectedFace[], matches: CandidateMatchWithBox[]) => {
     if (!overlayCanvasRef.current || !videoRef.current) return;
     const canvas = overlayCanvasRef.current;
     const video = videoRef.current;
-
-    canvas.width = video.clientWidth;
-    canvas.height = video.clientHeight;
+    const viewWidth = video.clientWidth;
+    const viewHeight = video.clientHeight;
+    if (!viewWidth || !viewHeight) return;
+    const pixelRatio = window.devicePixelRatio || 1;
+    const backingWidth = Math.round(viewWidth * pixelRatio);
+    const backingHeight = Math.round(viewHeight * pixelRatio);
+    if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
+      canvas.width = backingWidth;
+      canvas.height = backingHeight;
+    }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    if (matches.length === 0) return;
+    const frame = lastFrameSizeRef.current;
+    if (!frame.width || !frame.height) return;
+    const scale = Math.max(viewWidth / frame.width, viewHeight / frame.height);
+    const offsetX = (viewWidth - frame.width * scale) / 2;
+    const offsetY = (viewHeight - frame.height * scale) / 2;
+    ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+    ctx.font = '600 12px Inter, sans-serif';
+    ctx.lineWidth = 2.5;
 
-    // Scale from frame resolution (e.g. 640x360) to video display size
-    const scaleX = canvas.width / (canvasRef.current?.width || 640);
-    const scaleY = canvas.height / (canvasRef.current?.height || 360);
-
-    matches.forEach((match) => {
-      const box = match.boundingBox;
+    faces.forEach((face) => {
+      const box = face.boundingBox;
       if (!box) return;
+      const x = offsetX + box.x * scale;
+      const y = offsetY + box.y * scale;
+      const width = box.width * scale;
+      const height = box.height * scale;
+      const match = matches.find(candidate => {
+        const matchedBox = candidate.boundingBox;
+        return matchedBox && matchedBox.x === box.x && matchedBox.y === box.y
+          && matchedBox.width === box.width && matchedBox.height === box.height;
+      });
+      const color = match ? '#f59e0b' : '#34d399';
+      ctx.strokeStyle = color;
+      ctx.strokeRect(x, y, width, height);
 
-      const x = box.x * scaleX;
-      const y = box.y * scaleY;
-      const w = box.width * scaleX;
-      const h = box.height * scaleY;
-
-      // Draw detection rectangle
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = match.confidenceTier === 'HIGH' ? '#10b981' : '#f59e0b';
-      ctx.strokeRect(x, y, w, h);
-
-      // Label background banner
-      const sim = Math.round((match.similarityScore || 0) * 100);
-      const labelText = `${match.missingPersonName} (${sim}%)`;
-      ctx.font = 'bold 12px Inter, sans-serif';
+      const confidence = Number.isFinite(face.confidence) ? `${Math.round(face.confidence * 100)}%` : '';
+      const labelText = match
+        ? `Suggestion · ${match.missingPersonName} (${Math.round((match.similarityScore || 0) * 100)}%)`
+        : `Face${confidence ? ` · ${confidence}` : ''}`;
       const textWidth = ctx.measureText(labelText).width;
-
-      ctx.fillStyle = match.confidenceTier === 'HIGH' ? '#10b981' : '#f59e0b';
-      ctx.fillRect(x, Math.max(0, y - 24), textWidth + 16, 24);
-
-      // Label text
+      const labelY = Math.max(0, y - 24);
+      ctx.fillStyle = color;
+      ctx.fillRect(x, labelY, textWidth + 14, 22);
       ctx.fillStyle = '#0f172a';
-      ctx.fillText(labelText, x + 8, Math.max(16, y - 7));
+      ctx.fillText(labelText, x + 7, Math.max(15, labelY + 15));
     });
   };
 
   useEffect(() => {
+    mountedRef.current = true;
+    const viewport = videoRef.current?.parentElement;
+    if (viewport && typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(() => drawBoundingBoxes(latestFacesRef.current, latestMatchesRef.current));
+      observer.observe(viewport);
+      overlayResizeObserverRef.current = observer;
+    }
     return () => {
+      mountedRef.current = false;
+      overlayResizeObserverRef.current?.disconnect();
+      overlayResizeObserverRef.current = null;
       stopCamera();
     };
   }, []);
@@ -307,9 +408,9 @@ export const LiveCameraPage: React.FC = () => {
           <header className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-center">
             <div>
               <div className="flex items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800 border border-emerald-200">
+                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold ${cameraStatus === 'Active' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : cameraStatus === 'Initializing' ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-slate-200 bg-slate-100 text-slate-600'}`}>
                   <Radio size={12} className={isStreaming ? 'animate-pulse text-emerald-600' : 'text-slate-400'} />
-                  {isStreaming ? 'Live Inference Active' : 'Camera Ready'}
+                  {cameraStatus === 'Active' ? 'Camera Active' : cameraStatus === 'Initializing' ? 'Initializing Camera' : 'Camera Stopped'}
                 </span>
                 <span className="text-xs text-slate-500">
                   Socket: {socketConnected ? 'Connected' : 'Offline'}
@@ -328,9 +429,11 @@ export const LiveCameraPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={startCamera}
-                  className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#1d5147] px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#163f37] transition-colors"
+                  disabled={cameraStatus === 'Initializing'}
+                  className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#1d5147] px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#163f37] transition-colors disabled:cursor-wait disabled:opacity-70"
                 >
-                  <Camera size={16} /> Start Camera Stream
+                  {cameraStatus === 'Initializing' ? <RefreshCw size={16} className="animate-spin" /> : <Camera size={16} />}
+                  {cameraStatus === 'Initializing' ? 'Initializing…' : 'Start Camera Stream'}
                 </button>
               ) : (
                 <button
@@ -356,6 +459,16 @@ export const LiveCameraPage: React.FC = () => {
             </div>
           )}
 
+          {detectionError && (
+            <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 flex items-start gap-3">
+              <AlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-700" />
+              <div>
+                <p className="font-semibold">Detection service unavailable</p>
+                <p className="mt-1 text-xs leading-5 text-amber-900">{detectionError}</p>
+              </div>
+            </div>
+          )}
+
           {/* Configuration Controls Bar */}
           <div className="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm md:grid-cols-4">
             <div>
@@ -363,7 +476,7 @@ export const LiveCameraPage: React.FC = () => {
                 Camera Device
               </label>
               <select
-                disabled={isStreaming}
+                disabled={cameraStatus !== 'Stopped'}
                 value={selectedDeviceId}
                 onChange={(e) => setSelectedDeviceId(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-[#1d5147] focus:bg-white focus:outline-none"
@@ -466,17 +579,19 @@ export const LiveCameraPage: React.FC = () => {
                       <div className="mx-auto mb-3 grid h-12 w-12 place-items-center rounded-full bg-slate-900 border border-slate-800 text-slate-300">
                         <Video size={24} />
                       </div>
-                      <h3 className="text-base font-semibold text-slate-200">Camera Stream Inactive</h3>
+                      <h3 className="text-base font-semibold text-slate-200">{cameraStatus === 'Initializing' ? 'Initializing camera…' : 'Camera Stream Stopped'}</h3>
                       <p className="mt-1 text-xs text-slate-400">
-                        Click "Start Camera Stream" to initialize browser webcam ingestion.
+                        {cameraStatus === 'Initializing' ? 'Waiting for camera permission and video preview.' : 'Start the camera to scan live frames for faces.'}
                       </p>
-                      <button
-                        type="button"
-                        onClick={startCamera}
-                        className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#1d5147] px-4 py-2 text-xs font-semibold text-white hover:bg-[#163f37]"
-                      >
-                        <Camera size={14} /> Initialize Camera
-                      </button>
+                      {cameraStatus !== 'Initializing' && (
+                        <button
+                          type="button"
+                          onClick={startCamera}
+                          className="mt-4 inline-flex items-center gap-2 rounded-lg bg-[#1d5147] px-4 py-2 text-xs font-semibold text-white hover:bg-[#163f37]"
+                        >
+                          <Camera size={14} /> Initialize Camera
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -490,18 +605,24 @@ export const LiveCameraPage: React.FC = () => {
                       <span className="text-slate-400">|</span>
                       <span>Faces: {facesDetectedCount}</span>
                       <span className="text-slate-400">|</span>
-                      <span>Rate: ~1 frame / 1.2s</span>
+                      <span>Rate: {fpsCount ? `~${fpsCount} frame/s` : 'scanning'}</span>
                     </div>
 
                     <div className="flex items-center gap-2 rounded-lg bg-black/60 backdrop-blur-sm px-3 py-1.5 border border-white/10">
                       <span>Status:</span>
                       <span className={processingStatus === 'matched' ? 'text-amber-400 font-bold' : 'text-slate-300'}>
-                        {processingStatus === 'analyzing' ? 'Analyzing…' : processingStatus === 'matched' ? 'Lead Detected!' : 'Monitoring'}
+                        {processingStatus === 'analyzing' ? 'Analyzing…' : processingStatus === 'matched' ? 'Suggestion found' : 'Monitoring'}
                       </span>
                     </div>
                   </div>
                 )}
               </div>
+
+              {isStreaming && hasFrameResult && facesDetectedCount === 0 && processingStatus !== 'analyzing' && !detectionError && (
+                <p role="status" className="rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm text-slate-600">
+                  No faces detected in the latest analyzed frame.
+                </p>
+              )}
 
               {/* Status Note */}
               <div className="rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-600 flex items-start gap-3">

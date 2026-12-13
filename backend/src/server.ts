@@ -131,6 +131,7 @@ io.on('connection', (socket) => {
 
   // Real-time camera frame stream via WebSocket
   socket.on('camera:stream_frame', async (payload: {
+    requestId?: string;
     frameBase64: string;
     cameraId?: string;
     cameraName?: string;
@@ -184,8 +185,10 @@ io.on('connection', (socket) => {
 
       // Emit detections back to the active camera stream socket
       socket.emit('camera:stream_result', {
+        requestId: payload.requestId,
         success: true,
         facesDetected: result.facesDetected,
+        detectedFaces: result.detectedFaces,
         candidateMatches: result.candidateMatches,
         timestamp: new Date().toISOString()
       });
@@ -238,7 +241,7 @@ io.on('connection', (socket) => {
         }
       }
     } catch (err: any) {
-      socket.emit('camera:stream_result', { success: false, error: err.message });
+      socket.emit('camera:stream_result', { requestId: payload.requestId, success: false, error: err.message });
     }
   });
 
