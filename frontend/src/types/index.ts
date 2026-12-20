@@ -134,6 +134,8 @@ export interface VideoJob {
   cameraLocation?: string;
   originalFilename: string;
   fileSizeBytes: number;
+  sampleIntervalSeconds?: number;
+  matchingAvailable?: boolean;
   status: 'queued' | 'processing' | 'completed' | 'failed';
   progress: number;
   framesAnalyzed: number;
@@ -150,12 +152,16 @@ export interface DetectionEvent {
   detectionId: string;
   caseRef?: string;
   source: 'live_camera' | 'video_upload' | 'manual_upload';
+  videoJobId?: string;
+  sourceVideoId?: string;
   cameraId?: string;
   cameraName?: string;
   sourceTimestamp: string;
   processingTimestamp: string;
   frameTimestamp?: string;
   frameOffset?: number;
+  frameNumber?: number;
+  evidenceSha256?: string;
   evidenceImageUrl?: string;
   boundingBox?: { x: number; y: number; width: number; height: number };
   detectionConfidence: number;

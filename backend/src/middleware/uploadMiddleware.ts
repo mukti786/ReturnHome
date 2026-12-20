@@ -1,6 +1,7 @@
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import { isSupportedVideoUpload, MAX_VIDEO_UPLOAD_BYTES } from '../services/videoProcessing';
 
 const casesDir = path.resolve(__dirname, '../../uploads/cases');
 const evidenceDir = path.resolve(__dirname, '../../uploads/evidence');
@@ -71,7 +72,15 @@ export const uploadPublicReportPhoto = multer({
 
 export const uploadVideoFile = multer({
   storage: videoStorage,
-  limits: { fileSize: 250 * 1024 * 1024 } // 250 MB
+  limits: { fileSize: MAX_VIDEO_UPLOAD_BYTES, files: 1, fields: 20, parts: 21, fieldSize: 8000 },
+  fileFilter: (_req, file, cb) => {
+    if (!isSupportedVideoUpload(file.mimetype, file.originalname)) {
+      const error = new Error('Choose an MP4, AVI, MOV, MKV, or WebM video with a matching file type.');
+      (error as any).status = 415;
+      return cb(error);
+    }
+    return cb(null, true);
+  }
 });
 
 export const uploadLiveFrame = multer({

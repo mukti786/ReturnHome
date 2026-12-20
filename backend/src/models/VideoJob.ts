@@ -22,6 +22,8 @@ export interface IVideoJob extends Document {
   storedPath: string;
   fileSizeBytes: number;
   mimeType: string;
+  sampleIntervalSeconds: number;
+  matchingAvailable?: boolean;
   status: VideoJobStatus;
   progress: number; // 0-100
   framesAnalyzed: number;
@@ -52,6 +54,8 @@ const VideoJobSchema: Schema = new Schema(
     storedPath: { type: String, required: true },
     fileSizeBytes: { type: Number, required: true, min: 0 },
     mimeType: { type: String, required: true, maxlength: 100 },
+    sampleIntervalSeconds: { type: Number, required: true, min: 0.1, max: 30, default: 0.5 },
+    matchingAvailable: { type: Boolean },
     status: {
       type: String,
       enum: ['queued', 'processing', 'completed', 'failed'],

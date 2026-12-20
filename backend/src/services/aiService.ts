@@ -37,6 +37,18 @@ export interface CandidateMatchResult {
   faceQuality?: any;
   status: 'Pending Review';
   notes: string;
+  frameNumber?: number;
+  faceIndex?: number;
+}
+
+export interface VideoFaceDetectionResult {
+  frameNumber: number;
+  faceIndex: number;
+  videoTimestamp: string;
+  boundingBox: { x: number; y: number; width: number; height: number };
+  confidence: number;
+  faceQuality?: any;
+  evidenceFile: string;
 }
 
 export interface DetectedFaceResult {
@@ -213,18 +225,22 @@ export class AIService {
     cameraId: string,
     cameraName: string,
     cameraLocation: string,
-    registeredPersons: any[]
+    registeredPersons: any[],
+    sampleIntervalSeconds: number = 0.5,
+    sourceVideoId?: string
   ): Promise<{
     framesAnalyzed: number;
     facesDetected: number;
     tracksCreated: number;
+    matchingAvailable: boolean;
+    detectedFaces: VideoFaceDetectionResult[];
     potentialMatches: CandidateMatchResult[];
   }> {
     const isOnline = await this.isServiceOnline();
 
     if (isOnline) {
       try {
-        const fileBuffer = fs.readFileSync(videoPath);
+        const fileBuffer = await fs.promises.readFile(videoPath);
         const blob = new Blob([fileBuffer]);
         const formData = new FormData();
         formData.append('video', blob, path.basename(videoPath));
@@ -232,6 +248,8 @@ export class AIService {
         formData.append('camera_id', cameraId);
         formData.append('camera_name', cameraName);
         formData.append('camera_location', cameraLocation);
+        formData.append('sample_interval_seconds', String(sampleIntervalSeconds));
+        if (sourceVideoId) formData.append('source_video_id', sourceVideoId);
         formData.append('registered_data', JSON.stringify(registeredPersons));
 
         const res = await fetch(`${AI_SERVICE_URL}/api/ai/analyze-video`, {
@@ -241,13 +259,23 @@ export class AIService {
 
         if (res.ok) {
           const data: any = await res.json();
-          if (!Number.isInteger(data.frames_analyzed) || !Number.isInteger(data.faces_detected) || !Number.isInteger(data.tracks_created) || !Array.isArray(data.potential_matches)) {
+          if (!Number.isInteger(data.frames_analyzed) || !Number.isInteger(data.faces_detected) || !Number.isInteger(data.tracks_created) || !Array.isArray(data.detected_faces) || !Array.isArray(data.potential_matches)) {
             throw new Error('AI service returned an invalid video analysis response.');
           }
           return {
             framesAnalyzed: data.frames_analyzed,
             facesDetected: data.faces_detected,
             tracksCreated: data.tracks_created,
+            matchingAvailable: data.matching_available === true,
+            detectedFaces: data.detected_faces.map((face: any) => ({
+              frameNumber: face.frame_number,
+              faceIndex: face.face_index,
+              videoTimestamp: face.video_timestamp,
+              boundingBox: face.bounding_box,
+              confidence: face.confidence,
+              faceQuality: face.face_quality,
+              evidenceFile: face.evidence_file,
+            })),
             potentialMatches: data.potential_matches,
           };
         }

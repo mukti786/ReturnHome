@@ -4,6 +4,9 @@ import { DetectionEvent } from '../models/DetectionEvent';
 import { Case } from '../models/Case';
 import { isMongoConnected } from '../config/db';
 import { memoryStore, saveToDisk } from '../store/memoryStore';
+import path from 'path';
+import fs from 'fs';
+import { canAccessCaseEvidence, resolveEvidenceFramePath, sha256File } from '../services/videoProcessing';
 
 function dbUnavailable(res: Response) {
   return res.status(503).json({ success: false, message: 'Database is unavailable. Please try again later.' });
@@ -33,6 +36,10 @@ export interface UnifiedEvidenceItem {
   notes?: string;
   cameraId?: string;
   cameraName?: string;
+  videoJobId?: string;
+  sourceVideoId?: string;
+  frameNumber?: number;
+  evidenceSha256?: string;
 }
 
 export const getEvidence = async (req: AuthRequest, res: Response) => {
@@ -148,7 +155,7 @@ export const getEvidence = async (req: AuthRequest, res: Response) => {
       latitude: d.latitude,
       longitude: d.longitude,
       locationSource: d.locationSource || 'camera_config',
-      confidence: d.detectionConfidence || d.matchingConfidence,
+      confidence: d.matchingConfidence ?? d.detectionConfidence,
       confidenceTier: d.confidenceTier,
       boundingBox: d.boundingBox,
       frameOffset: d.frameOffset,
@@ -158,7 +165,11 @@ export const getEvidence = async (req: AuthRequest, res: Response) => {
       reviewedAt: d.reviewedAt,
       notes: d.reviewNotes,
       cameraId: d.cameraId,
-      cameraName: d.cameraName
+      cameraName: d.cameraName,
+      videoJobId: d.videoJobId ? String(d.videoJobId) : undefined,
+      sourceVideoId: d.sourceVideoId,
+      frameNumber: d.frameNumber,
+      evidenceSha256: d.evidenceSha256
     }));
 
     return res.json({
@@ -228,6 +239,36 @@ export const getEvidenceById = async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message || 'Failed to fetch evidence details.' });
+  }
+};
+
+export const getEvidenceImage = async (req: AuthRequest, res: Response) => {
+  try {
+    if (!req.user) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    if (!isMongoConnected) return dbUnavailable(res);
+    const detection = await DetectionEvent.findOne({ detectionId: req.params.id }).populate('caseId').lean() as any;
+    if (!detection) return res.status(404).json({ success: false, message: 'Evidence image not found.' });
+
+    const ownerId = detection.caseId?.createdBy ? String(detection.caseId.createdBy) : undefined;
+    if (!canAccessCaseEvidence(req.user.role, req.user.id, ownerId)) {
+      return res.status(403).json({ success: false, message: 'Access denied to this evidence image.' });
+    }
+
+    const evidenceDirectory = path.resolve(__dirname, '../../uploads/evidence');
+    if (!detection.evidenceStorageKey) return res.status(404).json({ success: false, message: 'Evidence image is no longer available.' });
+    const evidencePath = resolveEvidenceFramePath(evidenceDirectory, detection.evidenceStorageKey || '');
+    if (!fs.existsSync(evidencePath)) return res.status(404).json({ success: false, message: 'Evidence image is no longer available.' });
+    if (detection.evidenceSha256 && sha256File(evidencePath) !== detection.evidenceSha256) {
+      return res.status(409).json({ success: false, message: 'Evidence integrity check failed.' });
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.type('image/jpeg');
+    return res.sendFile(evidencePath, (error) => {
+      if (error && !res.headersSent) res.status(404).end();
+    });
+  } catch (error: any) {
+    console.error('[ReturnHome Evidence] Image access failed:', error.message);
+    return res.status(500).json({ success: false, message: 'The evidence image could not be opened.' });
   }
 };
 

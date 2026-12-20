@@ -28,6 +28,11 @@ describe('Evidence Center Tests', () => {
     expect(res.status).toBe(401);
   });
 
+  it('GET /api/evidence/:id/image should reject unauthenticated image access', async () => {
+    const res = await request(app).get('/api/evidence/private-video-frame/image');
+    expect(res.status).toBe(401);
+  });
+
   it('GET /api/evidence should return structured evidence list for authenticated user', async () => {
     if (!isMongoConnected || !citizenCookie) return;
 

@@ -9,6 +9,49 @@ import { DetectionEvent } from '../models/DetectionEvent';
 import { Case } from '../models/Case';
 import { AuditLog } from '../models/AuditLog';
 import { isMongoConnected } from '../config/db';
+import {
+  canAccessVideoJob,
+  canAccessCaseEvidence,
+  createVideoDetectionId,
+  isSupportedVideoUpload,
+  MAX_VIDEO_UPLOAD_BYTES,
+  parseFrameOffset,
+  resolveEvidenceFramePath,
+  resolveVideoSourcePath,
+  sha256File,
+  validateSampleInterval
+} from '../services/videoProcessing';
+
+const pendingVideoJobIds: string[] = [];
+let videoWorkerActive = false;
+
+function enqueueVideoJob(jobId: string) {
+  if (!pendingVideoJobIds.includes(jobId)) pendingVideoJobIds.push(jobId);
+  if (!videoWorkerActive) setImmediate(() => void drainVideoQueue());
+}
+
+async function drainVideoQueue() {
+  if (videoWorkerActive) return;
+  videoWorkerActive = true;
+  try {
+    while (pendingVideoJobIds.length > 0) {
+      await processVideoJob(pendingVideoJobIds.shift()!);
+    }
+  } finally {
+    videoWorkerActive = false;
+    if (pendingVideoJobIds.length > 0) setImmediate(() => void drainVideoQueue());
+  }
+}
+
+export async function resumeQueuedVideoJobs() {
+  if (!isMongoConnected) return;
+  await VideoJob.updateMany(
+    { status: 'processing' },
+    { $set: { status: 'queued', error: 'Processing resumed after a server restart.' } }
+  );
+  const queuedJobs = await VideoJob.find({ status: 'queued' }).select('_id').lean();
+  queuedJobs.forEach(job => enqueueVideoJob(String(job._id)));
+}
 
 function dbUnavailable(res: Response) {
   return res.status(503).json({ success: false, message: 'Database is unavailable. Please try again later.' });
@@ -25,20 +68,29 @@ async function writeAuditLog(data: any) {
  * The actual processing runs asynchronously in the background.
  */
 export const uploadVideo = async (req: AuthRequest, res: Response) => {
-  if (!isMongoConnected) return dbUnavailable(res);
+  if (!isMongoConnected) {
+    if (req.file?.path) {
+      try { fs.unlinkSync(req.file.path); } catch (error) { console.warn('[ReturnHome Video] Could not remove upload while database is unavailable:', (error as Error).message); }
+    }
+    return dbUnavailable(res);
+  }
 
   if (!req.file) {
     return res.status(400).json({ success: false, message: 'No video file provided.' });
   }
 
-  const allowedMimes = ['video/mp4', 'video/x-msvideo', 'video/quicktime', 'video/x-matroska', 'video/webm'];
-  if (!allowedMimes.includes(req.file.mimetype)) {
-    fs.unlinkSync(req.file.path);
+  if (req.file.size > MAX_VIDEO_UPLOAD_BYTES || !isSupportedVideoUpload(req.file.mimetype, req.file.originalname)) {
+    try { fs.unlinkSync(req.file.path); } catch (error) { console.warn('[ReturnHome Video] Could not remove rejected upload:', (error as Error).message); }
     return res.status(400).json({ success: false, message: 'Only MP4, AVI, MOV, MKV, and WebM video files are supported.' });
   }
 
   try {
     const { caseId: caseRef, cameraId, cameraName, cameraLocation, cameraLatitude, cameraLongitude } = req.body;
+    const sampleIntervalSeconds = validateSampleInterval(req.body.sampleIntervalSeconds ?? 0.5);
+    if (sampleIntervalSeconds === null) {
+      try { fs.unlinkSync(req.file.path); } catch (error) { console.warn('[ReturnHome Video] Could not remove upload with invalid sample interval:', (error as Error).message); }
+      return res.status(400).json({ success: false, message: 'Frame sample interval must be between 0.1 and 30 seconds.' });
+    }
 
     // Resolve case if provided
     let caseObjectId: any;
@@ -47,10 +99,12 @@ export const uploadVideo = async (req: AuthRequest, res: Response) => {
       const caseDoc = await Case.findOne(
         caseRef.match(/^[0-9a-fA-F]{24}$/) ? { _id: caseRef } : { caseId: caseRef }
       ).select('_id caseId').lean();
-      if (caseDoc) {
-        caseObjectId = caseDoc._id;
-        resolvedCaseRef = caseDoc.caseId;
+      if (!caseDoc) {
+        try { fs.unlinkSync(req.file.path); } catch (error) { console.warn('[ReturnHome Video] Could not remove upload for unknown case:', (error as Error).message); }
+        return res.status(404).json({ success: false, message: 'The selected case could not be found.' });
       }
+      caseObjectId = caseDoc._id;
+      resolvedCaseRef = caseDoc.caseId;
     }
 
     const jobId = `JOB-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -71,6 +125,7 @@ export const uploadVideo = async (req: AuthRequest, res: Response) => {
       storedPath: req.file.path,
       fileSizeBytes: req.file.size,
       mimeType: req.file.mimetype,
+      sampleIntervalSeconds,
       status: 'queued'
     });
 
@@ -85,10 +140,8 @@ export const uploadVideo = async (req: AuthRequest, res: Response) => {
       details: `Video uploaded for job ${jobId}. File: ${req.file.originalname} (${Math.round(req.file.size / 1024)} KB).`
     });
 
-    // Start processing asynchronously — do not await
-    setImmediate(() => processVideoJob(job._id.toString()).catch(err => {
-      console.error(`[ReturnHome Video] Background job ${jobId} failed:`, err.message);
-    }));
+    // Queue processing asynchronously and serialize model-heavy analysis in this process.
+    enqueueVideoJob(job._id.toString());
 
     return res.status(202).json({
       success: true,
@@ -98,7 +151,7 @@ export const uploadVideo = async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     // Clean up the uploaded file if DB save failed
-    try { if (req.file?.path) fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+    try { if (req.file?.path) fs.unlinkSync(req.file.path); } catch (cleanupError) { console.warn('[ReturnHome Video] Could not remove upload after job creation failed:', (cleanupError as Error).message); }
     return res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -107,15 +160,18 @@ export const uploadVideo = async (req: AuthRequest, res: Response) => {
  * Background video processing worker. Called with setImmediate after upload.
  */
 async function processVideoJob(jobMongoId: string): Promise<void> {
-  const job = await VideoJob.findById(jobMongoId);
-  if (!job) return;
-
-  await VideoJob.findByIdAndUpdate(jobMongoId, { status: 'processing', startedAt: new Date(), progress: 5 });
-
-  // Emit socket event if io is available (we'll attach it at module level)
+  let job: any;
   const io = (global as any).__returnhome_io;
 
   try {
+    // Atomic claim prevents a worker retry or duplicate dispatch from processing the same job concurrently.
+    job = await VideoJob.findOneAndUpdate(
+      { _id: jobMongoId, status: 'queued' },
+      { $set: { status: 'processing', startedAt: new Date(), progress: 5 }, $unset: { error: 1 } },
+      { new: true }
+    );
+    if (!job) return;
+
     // Load all active case embeddings for matching
     const activeCases = await Case.find({
       status: { $nin: ['Located', 'Closed'] },
@@ -142,53 +198,80 @@ async function processVideoJob(jobMongoId: string): Promise<void> {
       job.cameraId || 'MANUAL',
       job.cameraName || 'Manual Upload',
       job.cameraLocation || 'Not specified',
-      registeredPersons
+      registeredPersons,
+      job.sampleIntervalSeconds,
+      job.jobId
     );
 
     await VideoJob.findByIdAndUpdate(jobMongoId, { progress: 80 });
     if (io) io.emit('video:progress', { jobId: job.jobId, status: 'processing', progress: 80 });
 
-    // Persist each potential match as a DetectionEvent
+    // Persist every real detected face; candidate similarities are optional, unverified metadata.
     const detectionIds: any[] = [];
-    for (const match of result.potentialMatches) {
-      const eventId = `DET-VID-${Date.now()}-${randomUUID().slice(0, 6).toUpperCase()}`;
+    const candidatesByFace = new Map(result.potentialMatches.map(match => [`${match.frameNumber}:${match.faceIndex}`, match]));
+    const frameHashes = new Map<string, string>();
+    const evidenceDirectory = path.resolve(__dirname, '../../uploads/evidence');
+    for (const face of result.detectedFaces) {
+      const candidate = candidatesByFace.get(`${face.frameNumber}:${face.faceIndex}`);
+      const eventId = createVideoDetectionId(String(job._id), face.frameNumber, face.faceIndex);
+      const evidencePath = resolveEvidenceFramePath(evidenceDirectory, face.evidenceFile);
+      if (!fs.existsSync(evidencePath)) throw new Error(`Extracted evidence frame is missing for source frame ${face.frameNumber}.`);
+      let evidenceSha256 = frameHashes.get(face.evidenceFile);
+      if (!evidenceSha256) {
+        evidenceSha256 = sha256File(evidencePath);
+        frameHashes.set(face.evidenceFile, evidenceSha256);
+      }
+      const relatedCase = candidate
+        ? await Case.findOne({ caseId: candidate.caseId }).select('_id caseId').lean()
+        : job.caseId ? { _id: job.caseId, caseId: job.caseRef } : null;
 
-      // Resolve caseId from caseRef
-      const relatedCase = await Case.findOne({ caseId: match.caseId }).select('_id caseId').lean();
-
-      const detection = await DetectionEvent.create({
+      const event = {
         detectionId: eventId,
         caseId: relatedCase?._id,
-        caseRef: match.caseId,
+        caseRef: candidate?.caseId || job.caseRef,
         source: 'video_upload',
-        cameraId: match.cameraId,
-        cameraName: match.cameraName,
+        cameraId: job.cameraId,
+        cameraName: job.cameraName,
         videoJobId: job._id,
+        sourceVideoId: job.jobId,
         sourceTimestamp: new Date(),
         processingTimestamp: new Date(),
-        frameTimestamp: match.videoTimestamp,
-        frameOffset: match.videoTimestamp ? parseFrameOffset(match.videoTimestamp) : undefined,
-        evidenceImageUrl: match.detectedFrameUrl,
-        boundingBox: match.boundingBox,
-        detectionConfidence: match.similarityScore || 0,
-        matchingConfidence: match.similarityScore,
-        confidenceTier: match.confidenceTier,
+        frameTimestamp: face.videoTimestamp,
+        frameOffset: parseFrameOffset(face.videoTimestamp),
+        frameNumber: face.frameNumber,
+        evidenceImageUrl: `/api/evidence/${eventId}/image`,
+        evidenceStorageKey: face.evidenceFile,
+        evidenceSha256,
+        boundingBox: face.boundingBox,
+        detectionConfidence: face.confidence,
+        matchingConfidence: candidate?.similarityScore,
+        confidenceTier: candidate?.confidenceTier,
         cameraLocation: job.cameraLocation,
         latitude: job.cameraLatitude,
         longitude: job.cameraLongitude,
         locationSource: job.cameraLatitude ? 'camera_config' : 'unknown',
-        missingPersonName: match.missingPersonName,
-        missingPersonPhoto: match.missingPersonPhoto,
-        trackingId: match.trackingId,
+        missingPersonName: candidate?.missingPersonName,
+        missingPersonPhoto: candidate?.missingPersonPhoto,
+        trackingId: candidate?.trackingId,
         reviewStatus: 'Pending Review',
-        faceQuality: match.faceQuality
-      });
+        faceQuality: face.faceQuality,
+        reviewNotes: candidate?.notes || 'YuNet detected a face in this frame. No identity suggestion was returned.'
+      };
+      const upsert = await DetectionEvent.updateOne(
+        { detectionId: eventId },
+        { $setOnInsert: event },
+        { upsert: true }
+      );
+      const savedId = upsert.upsertedId || (await DetectionEvent.findOne({ detectionId: eventId }).select('_id').lean())?._id;
+      if (savedId) detectionIds.push(savedId);
 
-      detectionIds.push(detection._id);
-
-      // Update the related case status
-      if (relatedCase) {
-        await Case.findByIdAndUpdate(relatedCase._id, {
+      // Update case status and broadcast only for newly inserted unverified suggestions.
+      if (candidate && relatedCase) {
+        const caseActivity = `Video analysis produced an unverified candidate suggestion (${Math.round(candidate.similarityScore * 100)}% similarity) in job ${job.jobId}.`;
+        await Case.findOneAndUpdate({
+          _id: relatedCase._id,
+          'activityLog.description': { $ne: caseActivity }
+        }, {
           $set: { status: 'Potential Sighting' },
           $push: {
             activityLog: {
@@ -196,21 +279,22 @@ async function processVideoJob(jobMongoId: string): Promise<void> {
               userId: 'system',
               userName: 'ReturnHome AI Engine',
               action: 'Potential Sighting Detected',
-              description: `Video analysis produced candidate match (${Math.round((match.similarityScore || 0) * 100)}% similarity) in job ${job.jobId}.`
+              description: caseActivity
             }
           }
         });
       }
 
-      if (io) {
+      if (io && candidate && upsert.upsertedId) {
         io.emit('detection:new', {
           jobId: job.jobId,
           detectionId: eventId,
-          caseId: match.caseId,
-          missingPersonName: match.missingPersonName,
-          similarityScore: match.similarityScore,
-          confidenceTier: match.confidenceTier,
-          evidenceImageUrl: match.detectedFrameUrl
+          caseId: candidate.caseId,
+          missingPersonName: candidate.missingPersonName,
+          similarityScore: candidate.similarityScore,
+          confidenceTier: candidate.confidenceTier,
+          evidenceImageUrl: `/api/evidence/${eventId}/image`,
+          frameTimestamp: face.videoTimestamp
         });
       }
     }
@@ -221,7 +305,8 @@ async function processVideoJob(jobMongoId: string): Promise<void> {
       progress: 100,
       framesAnalyzed: result.framesAnalyzed,
       facesDetected: result.facesDetected,
-      candidateMatchesFound: result.potentialMatches.length,
+      matchingAvailable: result.matchingAvailable,
+      candidateMatchesFound: await DetectionEvent.countDocuments({ videoJobId: job._id, matchingConfidence: { $exists: true } }),
       completedAt: new Date(),
       detectionEventIds: detectionIds
     });
@@ -237,23 +322,16 @@ async function processVideoJob(jobMongoId: string): Promise<void> {
 
     console.log(`[ReturnHome Video] Job ${job.jobId} complete. Frames: ${result.framesAnalyzed}, Faces: ${result.facesDetected}, Matches: ${result.potentialMatches.length}`);
   } catch (err: any) {
-    console.error(`[ReturnHome Video] Job ${job.jobId} failed:`, err.message);
-    await VideoJob.findByIdAndUpdate(jobMongoId, {
-      status: 'failed',
-      error: err.message?.slice(0, 2000) || 'Unknown error',
-      completedAt: new Date()
-    });
-
-    if (io) io.emit('video:error', { jobId: job.jobId, error: err.message });
+    console.error(`[ReturnHome Video] Job ${job?.jobId || jobMongoId} failed:`, err.message);
+    if (job) {
+      await VideoJob.findByIdAndUpdate(jobMongoId, {
+        status: 'failed',
+        error: err.message?.slice(0, 2000) || 'Unknown error',
+        completedAt: new Date()
+      });
+      if (io) io.emit('video:error', { jobId: job.jobId, error: err.message });
+    }
   }
-}
-
-function parseFrameOffset(timestamp: string): number {
-  // Parse "MM:SS" or "HH:MM:SS" into seconds
-  const parts = timestamp.split(':').map(Number);
-  if (parts.length === 2) return parts[0] * 60 + parts[1];
-  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-  return 0;
 }
 
 const inMemoryVideoJobs = [
@@ -344,10 +422,54 @@ export const getVideoJobById = async (req: AuthRequest, res: Response) => {
     // Fetch associated detection events
     const detections = await DetectionEvent.find({
       videoJobId: (job as any)._id
-    }).sort({ sourceTimestamp: -1 }).lean();
+    }).populate('caseId', 'createdBy').sort({ sourceTimestamp: -1 }).lean() as any[];
+    const visibleDetections = detections.filter(detection =>
+      canAccessCaseEvidence(req.user?.role || '', req.user?.id || '', detection.caseId?.createdBy ? String(detection.caseId.createdBy) : undefined)
+    );
 
-    return res.json({ success: true, job, detections });
+    return res.json({ success: true, job, detections: visibleDetections });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const getVideoJobFile = async (req: AuthRequest, res: Response) => {
+  try {
+    if (!isMongoConnected) return dbUnavailable(res);
+    const job = await VideoJob.findOne({ jobId: req.params.id }).select('+storedPath uploadedBy').lean() as any;
+    if (!job) return res.status(404).json({ success: false, message: 'Video job not found.' });
+    if (!req.user || !canAccessVideoJob(req.user.role, req.user.id, String(job.uploadedBy))) {
+      return res.status(403).json({ success: false, message: 'Access denied.' });
+    }
+    const videoDirectory = path.resolve(__dirname, '../../uploads/videos');
+    const videoPath = resolveVideoSourcePath(videoDirectory, job.storedFilename || '');
+    if (!fs.existsSync(videoPath)) {
+      return res.status(404).json({ success: false, message: 'The source video is no longer available.' });
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (job.mimeType) res.type(job.mimeType);
+    return res.sendFile(videoPath, { acceptRanges: true }, (error) => {
+      if (error && !res.headersSent) res.status(404).end();
+    });
+  } catch (error: any) {
+    console.error('[ReturnHome Video] Source playback failed:', error.message);
+    return res.status(500).json({ success: false, message: 'The source video could not be opened.' });
+  }
+};
+
+export const retryVideoJob = async (req: AuthRequest, res: Response) => {
+  try {
+    if (!isMongoConnected) return dbUnavailable(res);
+    const job = await VideoJob.findOneAndUpdate(
+      { jobId: req.params.id, status: 'failed' },
+      { $set: { status: 'queued', progress: 0 }, $unset: { error: 1, startedAt: 1, completedAt: 1 } },
+      { new: true }
+    ).select('_id jobId');
+    if (!job) return res.status(409).json({ success: false, message: 'Only failed video jobs can be retried.' });
+    enqueueVideoJob(job._id.toString());
+    return res.status(202).json({ success: true, jobId: job.jobId, status: 'queued', message: 'Video job queued for retry.' });
+  } catch (error: any) {
+    console.error('[ReturnHome Video] Retry request failed:', error.message);
+    return res.status(500).json({ success: false, message: 'The video job could not be retried.' });
   }
 };

@@ -7,6 +7,7 @@ import path from 'path';
 import fs from 'fs';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
+import multer from 'multer';
 import { randomUUID } from 'crypto';
 import { connectDB, isMongoConnected } from './config/db';
 
@@ -28,6 +29,7 @@ import { UserService } from './services/userService';
 import bcrypt from 'bcryptjs';
 import { Case } from './models/Case';
 import { DetectionEvent } from './models/DetectionEvent';
+import { resumeQueuedVideoJobs } from './controllers/videoController';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -112,6 +114,13 @@ app.use('/api/auth/login', authLimiter);
 app.use('/api/auth/register', authLimiter);
 
 // Serve static uploads
+app.use('/uploads/videos', (_req, res) => res.status(404).json({ success: false, message: 'Use the authorized video playback endpoint.' }));
+app.use('/uploads/evidence', (req, res, next) => {
+  if (/^evd-video-/i.test(path.basename(req.path))) {
+    return res.status(404).json({ success: false, message: 'Use the authorized evidence endpoint.' });
+  }
+  return next();
+});
 app.use('/uploads', protect, express.static(path.join(__dirname, '../uploads')));
 
 // Brand & System Header
@@ -292,6 +301,9 @@ app.use((req, res) => {
 
 app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   if (error?.type === 'entity.too.large') return res.status(413).json({ success: false, message: 'The request exceeds the supported upload size.' });
+  if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ success: false, message: 'Video file exceeds the 250 MB upload limit.' });
+  if (error instanceof multer.MulterError) return res.status(400).json({ success: false, message: 'The video upload is incomplete or contains too many form fields.' });
+  if (error?.status === 415) return res.status(415).json({ success: false, message: error.message });
   if (error instanceof SyntaxError && 'body' in error) return res.status(400).json({ success: false, message: 'Request body must contain valid JSON.' });
   console.error('[ReturnHome API] Unhandled request error:', error?.message || 'Unknown error');
   return res.status(500).json({ success: false, message: 'The server could not complete this request.' });
@@ -356,6 +368,7 @@ const ensureDefaultUsers = async () => {
 // Start Server
 export const startServer = async () => {
   await connectDB();
+  await resumeQueuedVideoJobs();
   await ensureDefaultUsers();
   return server.listen(PORT, () => {
     console.log(`

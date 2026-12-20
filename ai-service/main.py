@@ -37,6 +37,7 @@ import torch.nn.functional as F
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from video_utils import format_video_timestamp, iter_sampled_frames, sample_rate_frames
 
 app = FastAPI(
     title="ReturnHome AI Service",
@@ -529,6 +530,8 @@ async def analyze_video(
     camera_id: Optional[str] = Form("CAM-01"),
     camera_name: Optional[str] = Form("Railway Station Gate 3 Feed"),
     camera_location: Optional[str] = Form("New Delhi Railway Station - Gate 3 Concourse"),
+    sample_interval_seconds: float = Form(0.5),
+    source_video_id: Optional[str] = Form(None),
     registered_data: Optional[str] = Form("[]"),
     video: UploadFile = File(...)
 ):
@@ -541,109 +544,129 @@ async def analyze_video(
     - Compares with registered missing persons
     - Generates genuine candidate matches with evidence snapshots
     """
+    try:
+        sample_rate_frames(30.0, sample_interval_seconds)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
     registered_persons = parse_registered_data(registered_data or "[]")
     temp_video_path = os.path.join(EVIDENCE_DIR, f"temp_{uuid.uuid4().hex}.video")
     await save_limited_upload(video, temp_video_path, MAX_VIDEO_BYTES)
-        
-    cap = cv2.VideoCapture(temp_video_path)
-    if not cap.isOpened():
-        if os.path.exists(temp_video_path):
-            os.remove(temp_video_path)
-        raise HTTPException(status_code=400, detail="Cannot read video stream format.")
-        
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    
-    frames_analyzed = 0
-    faces_detected_count = 0
-    sample_rate = max(1, int(fps / 2)) # Sample 2 frames per second
-    
-    potential_matches = []
-    frame_idx = 0
-    
-    while cap.isOpened():
-        ret, frame_bgr = cap.read()
-        if not ret:
-            break
-            
-        if frame_idx % sample_rate == 0:
+    cap = None
+    generated_evidence_paths = []
+    analysis_completed = False
+    try:
+        cap = cv2.VideoCapture(temp_video_path)
+        if not cap.isOpened():
+            raise HTTPException(status_code=400, detail="Cannot read video stream format.")
+
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = fps if math.isfinite(fps) and fps > 0 else 30.0
+        frames_analyzed = 0
+        faces_detected_count = 0
+        detected_faces = []
+        potential_matches = []
+        safe_video_id = "".join(char for char in (source_video_id or "video") if char.isalnum() or char in "-_" )[:80] or "video"
+
+        for frame_idx, frame_bgr in iter_sampled_frames(cap, fps, sample_interval_seconds):
             frames_analyzed += 1
             faces = detect_faces_in_bgr(frame_bgr)
             faces_detected_count += len(faces)
-            
-            for face in faces:
-                emb = extract_resnet_embedding(face["crop"])
-                
-                # Check match against target case or all registered cases
-                for person in registered_persons:
-                    if case_id and person.get("case_id") != case_id:
-                        continue
-                        
-                    p_emb = person.get("embedding", [])
-                    if len(p_emb) == 512:
-                        sim = compute_cosine_similarity(emb, p_emb)
-                        if sim >= 0.65 and len(potential_matches) < 5:
-                            # Candidate match found in video
-                            tier = "HIGH" if sim >= 0.85 else "MEDIUM"
-                            match_uid = f"MATCH-VID-{int(time.time()) % 10000:04d}-{len(potential_matches)+1}"
-                            tracking_id = f"TRACK-{int(time.time()) % 1000:03d}"
-                            
-                            # Draw bounding box
-                            box = face["box"]
-                            x, y, bw, bh = box["x"], box["y"], box["width"], box["height"]
-                            evidence_img = frame_bgr.copy()
-                            cv2.rectangle(evidence_img, (x, y), (x + bw, y + bh), (0, 200, 255), 3)
-                            label = f"{person['name']} ({round(sim * 100, 1)}%)"
-                            cv2.rectangle(evidence_img, (x, max(0, y - 28)), (x + len(label) * 11, max(0, y)), (0, 200, 255), -1)
-                            cv2.putText(evidence_img, label, (x + 4, max(18, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (15, 23, 42), 2)
-                            
-                            ev_file = f"evd-vid-{match_uid}.jpg"
-                            cv2.imwrite(os.path.join(EVIDENCE_DIR, ev_file), evidence_img)
-                            
-                            sec = int(frame_idx / fps)
-                            timestamp_str = f"{sec // 60:02d}:{sec % 60:02d}"
-                            
-                            potential_matches.append({
-                                "matchId": match_uid,
-                                "caseId": person["case_id"],
-                                "missingPersonName": person["name"],
-                                "missingPersonPhoto": person.get("photo_url", ""),
-                                "detectedFrameUrl": f"/uploads/evidence/{ev_file}",
-                                "cameraId": camera_id,
-                                "cameraName": camera_name,
-                                "location": camera_location,
-                                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                "similarityScore": round(sim, 3),
-                                "confidenceTier": tier,
-                                "trackingId": tracking_id,
-                                "videoTimestamp": timestamp_str,
-                                "boundingBox": box,
-                                "faceQuality": face["quality"],
-                                "status": "Pending Review",
-                                "notes": f"Video detection checkpoint at {timestamp_str}. Similarity: {round(sim*100, 1)}%."
-                            })
-                            
-        frame_idx += 1
-        
-    cap.release()
-    if os.path.exists(temp_video_path):
-        os.remove(temp_video_path)
-        
-    # If video had no match, provide an informative result
-    # This service samples frames independently and does not implement cross-frame tracking.
-    tracks_created = 0
-    
-    return {
-        "success": True,
-        "filename": video.filename,
-        "case_id": case_id,
-        "camera_id": camera_id,
-        "frames_analyzed": frames_analyzed,
-        "faces_detected": faces_detected_count,
-        "tracks_created": tracks_created,
-        "potential_matches": potential_matches,
-    "disclaimer": "Experimental generic image-feature similarities are unverified candidate leads, not face-recognition results or confirmed identities."
-    }
+            if not faces:
+                continue
+
+            frame_timestamp = format_video_timestamp(frame_idx, fps)
+            evidence_img = frame_bgr.copy()
+            for face_index, face in enumerate(faces):
+                box = face["box"]
+                x, y, width, height = box["x"], box["y"], box["width"], box["height"]
+                cv2.rectangle(evidence_img, (x, y), (x + width, y + height), (0, 200, 255), 3)
+                cv2.putText(evidence_img, f"Face {face_index + 1}", (x + 3, max(18, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 2)
+
+                frame_face = {
+                    "frame_number": frame_idx,
+                    "face_index": face_index,
+                    "video_timestamp": frame_timestamp,
+                    "bounding_box": box,
+                    "confidence": face["confidence"],
+                    "face_quality": face["quality"],
+                }
+                detected_faces.append(frame_face)
+
+            evidence_filename = f"evd-video-{safe_video_id}-f{frame_idx}.jpg"
+            evidence_path = os.path.join(EVIDENCE_DIR, evidence_filename)
+            if not os.path.exists(evidence_path) or os.path.getsize(evidence_path) == 0:
+                if not cv2.imwrite(evidence_path, evidence_img):
+                    raise HTTPException(status_code=500, detail="Could not store an extracted evidence frame.")
+                generated_evidence_paths.append(evidence_path)
+            for face in detected_faces[-len(faces):]:
+                face["evidence_file"] = evidence_filename
+
+            for face_index, face in enumerate(faces):
+                best_person = None
+                best_similarity = 0.0
+                if resnet18 is not None:
+                    embedding = extract_resnet_embedding(face["crop"])
+                    for person in registered_persons:
+                        if case_id and person.get("case_id") != case_id:
+                            continue
+                        person_embedding = person.get("embedding", [])
+                        if len(person_embedding) == 512:
+                            similarity = compute_cosine_similarity(embedding, person_embedding)
+                            if similarity > best_similarity:
+                                best_person = person
+                                best_similarity = similarity
+
+                if best_person and best_similarity >= 0.65:
+                    tier = "HIGH" if best_similarity >= 0.85 else "MEDIUM"
+                    potential_matches.append({
+                        "matchId": f"MATCH-VID-{uuid.uuid4().hex[:12].upper()}",
+                        "caseId": best_person["case_id"],
+                        "missingPersonName": best_person["name"],
+                        "missingPersonPhoto": best_person.get("photo_url", ""),
+                        "detectedFrameUrl": f"/uploads/evidence/{evidence_filename}",
+                        "cameraId": camera_id,
+                        "cameraName": camera_name,
+                        "location": camera_location,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "similarityScore": round(best_similarity, 3),
+                        "confidenceTier": tier,
+                        "trackingId": f"TRACK-{uuid.uuid4().hex[:12].upper()}",
+                        "videoTimestamp": frame_timestamp,
+                        "frameNumber": frame_idx,
+                        "faceIndex": face_index,
+                        "boundingBox": face["box"],
+                        "faceQuality": face["quality"],
+                        "status": "Pending Review",
+                        "notes": f"YuNet detected face at {frame_timestamp}; experimental similarity {round(best_similarity * 100, 1)}% is an unverified suggestion."
+                    })
+
+        response = {
+            "success": True,
+            "filename": video.filename,
+            "case_id": case_id,
+            "camera_id": camera_id,
+            "sample_interval_seconds": sample_interval_seconds,
+            "frames_analyzed": frames_analyzed,
+            "faces_detected": faces_detected_count,
+            "detected_faces": detected_faces,
+            "matching_available": resnet18 is not None,
+            "matches_found": len(potential_matches),
+            "potential_matches": potential_matches,
+            "tracks_created": 0,
+            "disclaimer": "YuNet face detections are observations. Generic image-feature similarities are unverified suggestions, not confirmed identities."
+        }
+        analysis_completed = True
+        return response
+    finally:
+        if cap is not None:
+            cap.release()
+        if not analysis_completed:
+            for evidence_path in generated_evidence_paths:
+                if os.path.exists(evidence_path):
+                    os.remove(evidence_path)
+        if os.path.exists(temp_video_path):
+            os.remove(temp_video_path)
 
 if __name__ == "__main__":
     import uvicorn

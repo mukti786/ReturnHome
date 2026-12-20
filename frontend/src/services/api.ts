@@ -232,6 +232,12 @@ export const apiService = {
     return fetchAPI<{ success: boolean; job: VideoJob; detections: DetectionEvent[] }>(`/videos/${id}`);
   },
 
+  async retryVideoJob(id: string) {
+    return fetchAPI<{ success: boolean; jobId: string; status: string; message: string }>(`/videos/${encodeURIComponent(id)}/retry`, {
+      method: 'POST'
+    });
+  },
+
   // Live Camera Detection & Ingestion
   async processLiveFrame(formData: FormData) {
     return fetchAPI<{

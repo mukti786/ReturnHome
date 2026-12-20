@@ -21,6 +21,9 @@ export const VideoAnalysisPage: React.FC = () => {
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [uploadError, setUploadError] = useState<string>('');
   const [uploadSuccess, setUploadSuccess] = useState<string>('');
+  const [sampleIntervalSeconds, setSampleIntervalSeconds] = useState(0.5);
+  const [sourceVideoOffset, setSourceVideoOffset] = useState<number | null>(null);
+  const [sourceVideoError, setSourceVideoError] = useState('');
 
   // Active jobs & completed jobs
   const [jobs, setJobs] = useState<VideoJob[]>([]);
@@ -28,6 +31,10 @@ export const VideoAnalysisPage: React.FC = () => {
   const [jobDetections, setJobDetections] = useState<DetectionEvent[]>([]);
   const [isLoadingJobs, setIsLoadingJobs] = useState<boolean>(true);
   const [isLoadingDetails, setIsLoadingDetails] = useState<boolean>(false);
+  const [jobsError, setJobsError] = useState('');
+  const [detailsError, setDetailsError] = useState('');
+  const [retryingJobId, setRetryingJobId] = useState('');
+  const [retryError, setRetryError] = useState('');
 
   // Available cases & cameras
   const [availableCases, setAvailableCases] = useState<MissingPersonCase[]>([]);
@@ -38,6 +45,7 @@ export const VideoAnalysisPage: React.FC = () => {
   // Fetch initial data: jobs, active cases, cameras
   const loadData = async () => {
     setIsLoadingJobs(true);
+    setJobsError('');
     try {
       const [jobsRes, casesRes, camerasRes] = await Promise.allSettled([
         apiService.getVideoJobs(),
@@ -50,6 +58,9 @@ export const VideoAnalysisPage: React.FC = () => {
         if (jobsRes.value.jobs.length > 0 && !selectedJob) {
           void loadJobDetails(jobsRes.value.jobs[0].jobId);
         }
+      }
+      else if (jobsRes.status === 'rejected') {
+        setJobsError(jobsRes.reason instanceof Error ? jobsRes.reason.message : 'Video jobs could not be loaded. Please try again.');
       }
 
       if (casesRes.status === 'fulfilled' && casesRes.value.cases) {
@@ -100,6 +111,9 @@ export const VideoAnalysisPage: React.FC = () => {
 
     socket.on('video:error', (data: { jobId: string; error: string }) => {
       setJobs(prev => prev.map(j => (j.jobId === data.jobId ? { ...j, status: 'failed', error: data.error } : j)));
+      if (selectedJob?.jobId === data.jobId) {
+        setSelectedJob(previous => previous ? { ...previous, status: 'failed', error: data.error } : null);
+      }
     });
 
     return () => {
@@ -110,16 +124,36 @@ export const VideoAnalysisPage: React.FC = () => {
   // Load specific job details & detection events
   const loadJobDetails = async (jobId: string) => {
     setIsLoadingDetails(true);
+    setDetailsError('');
+    setSourceVideoOffset(null);
+    setSourceVideoError('');
     try {
       const res = await apiService.getVideoJobById(jobId);
       if (res.job) {
         setSelectedJob(res.job);
         setJobDetections(res.detections || []);
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      setDetailsError(err instanceof Error ? err.message : 'Evidence details could not be loaded. Please try again.');
     } finally {
       setIsLoadingDetails(false);
+    }
+  };
+
+  const handleRetryJob = async (event: React.MouseEvent, jobId: string) => {
+    event.stopPropagation();
+    setRetryingJobId(jobId);
+    setRetryError('');
+    try {
+      await apiService.retryVideoJob(jobId);
+      setJobs(previous => previous.map(job => job.jobId === jobId
+        ? { ...job, status: 'queued', progress: 0, error: undefined }
+        : job));
+      setSelectedJob(previous => previous?.jobId === jobId ? { ...previous, status: 'queued', progress: 0, error: undefined } : previous);
+    } catch (error) {
+      setRetryError(error instanceof Error ? error.message : 'The video job could not be retried.');
+    } finally {
+      setRetryingJobId('');
     }
   };
 
@@ -151,6 +185,10 @@ export const VideoAnalysisPage: React.FC = () => {
       setUploadError('Please select a video file to upload.');
       return;
     }
+    if (!Number.isFinite(sampleIntervalSeconds) || sampleIntervalSeconds < 0.1 || sampleIntervalSeconds > 30) {
+      setUploadError('Choose a frame sample interval between 0.1 and 30 seconds.');
+      return;
+    }
 
     setIsUploading(true);
     setUploadError('');
@@ -163,6 +201,7 @@ export const VideoAnalysisPage: React.FC = () => {
     formData.append('cameraId', selectedCameraId);
     formData.append('cameraName', availableCameras.find(c => c.cameraId === selectedCameraId)?.name || 'CCTV Station Feed');
     formData.append('cameraLocation', cameraLocation);
+    formData.append('sampleIntervalSeconds', String(sampleIntervalSeconds));
 
     try {
       setUploadProgress(40);
@@ -287,6 +326,24 @@ export const VideoAnalysisPage: React.FC = () => {
                     </select>
                   </div>
 
+                  <div>
+                    <label htmlFor="video-sample-interval" className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                      Frame sample interval (seconds)
+                    </label>
+                    <input
+                      id="video-sample-interval"
+                      type="number"
+                      min="0.1"
+                      max="30"
+                      step="0.1"
+                      value={sampleIntervalSeconds}
+                      onChange={(event) => setSampleIntervalSeconds(Number(event.target.value))}
+                      disabled={isUploading}
+                      className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-[#1d5147] focus:bg-white focus:outline-none"
+                    />
+                    <p className="mt-1 text-[10px] text-slate-500">Checks a frame about every {sampleIntervalSeconds.toFixed(1)} seconds (0.1–30 seconds).</p>
+                  </div>
+
                   {/* Location Input */}
                   <div>
                     <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
@@ -346,7 +403,7 @@ export const VideoAnalysisPage: React.FC = () => {
                   <Shield size={14} className="text-[#1d5147]" /> Asynchronous Architecture
                 </div>
                 <p className="text-[11px] leading-relaxed text-slate-500">
-                  Video processing runs asynchronously in a worker execution loop. Frames are sampled at 2 FPS, filtered through OpenCV YuNet, normalized via PyTorch ResNet, and matched against authorized case records. Results update live via Socket.IO.
+                  Video processing runs asynchronously. YuNet checks frames at the selected interval, records each detected face and exact source timestamp, and returns any experimental similarities as suggestions for investigator review.
                 </p>
               </div>
             </div>
@@ -355,6 +412,7 @@ export const VideoAnalysisPage: React.FC = () => {
             <div className="lg:col-span-2 space-y-6">
               {/* Previous Jobs Table / Cards */}
               <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                {retryError && <p role="alert" className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">{retryError}</p>}
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
                   <div>
                     <h2 className="text-sm font-semibold text-slate-900">Processing Jobs History</h2>
@@ -365,6 +423,8 @@ export const VideoAnalysisPage: React.FC = () => {
 
                 {isLoadingJobs ? (
                   <div className="py-8 text-center text-xs text-slate-400">Loading jobs…</div>
+                ) : jobsError ? (
+                  <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">{jobsError}</p>
                 ) : jobs.length === 0 ? (
                   <EmptyState icon={<Video size={20} />} title="No processing jobs yet" description="Choose a video and submit it above to start a review. Completed jobs and their candidate leads will appear here." className="border-0 bg-transparent" />
                 ) : (
@@ -406,6 +466,7 @@ export const VideoAnalysisPage: React.FC = () => {
                               )}
                             </div>
                             <p className="mt-1 text-xs text-slate-600 truncate">{job.originalFilename}</p>
+                            {job.error && <p className="mt-1 text-[10px] text-red-700">{job.error}</p>}
                             <p className="text-[10px] text-slate-400 flex items-center gap-2 mt-0.5">
                               <span>Location: {job.cameraLocation || 'Unknown'}</span>
                               <span>•</span>
@@ -420,6 +481,16 @@ export const VideoAnalysisPage: React.FC = () => {
                             <div className="text-[10px] text-slate-400">
                               {job.framesAnalyzed || 0} frames • {job.facesDetected || 0} faces
                             </div>
+                            {isFailed && (
+                              <button
+                                type="button"
+                                disabled={retryingJobId === job.jobId}
+                                onClick={(event) => void handleRetryJob(event, job.jobId)}
+                                className="mt-1 text-[10px] font-semibold text-[#1d5147] underline disabled:opacity-50"
+                              >
+                                {retryingJobId === job.jobId ? 'Queueing…' : 'Retry job'}
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -441,25 +512,55 @@ export const VideoAnalysisPage: React.FC = () => {
                       </p>
                     </div>
                     <span className="text-xs font-medium text-slate-500">
-                      {jobDetections.length} candidate leads
+                      {jobDetections.length} face observations
                     </span>
                   </div>
 
+                  {selectedJob.matchingAvailable === false && (
+                    <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                      YuNet face detections are available, but similarity suggestions were unavailable for this job.
+                    </p>
+                  )}
+
+                  {sourceVideoOffset !== null && (
+                    <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-950 p-3">
+                      <div className="flex items-center justify-between gap-3 text-xs text-white">
+                        <span>Source video at {jobDetections.find(detection => detection.frameOffset === sourceVideoOffset)?.frameTimestamp || `${sourceVideoOffset.toFixed(3)}s`}</span>
+                        <button type="button" onClick={() => { setSourceVideoOffset(null); setSourceVideoError(''); }} className="rounded border border-white/20 px-2 py-1 hover:bg-white/10">Close</button>
+                      </div>
+                      <video
+                        key={`${selectedJob.jobId}-${sourceVideoOffset}`}
+                        controls
+                        autoPlay
+                        preload="metadata"
+                        className="max-h-[60vh] w-full rounded-lg bg-black"
+                        src={`/api/videos/${encodeURIComponent(selectedJob.jobId)}/file#t=${sourceVideoOffset}`}
+                        onError={() => setSourceVideoError('The protected source video could not be opened. Your access or the stored file may have changed.')}
+                      />
+                      {sourceVideoError && <p role="alert" className="text-xs text-red-200">{sourceVideoError}</p>}
+                    </div>
+                  )}
+
+                  {detailsError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">{detailsError}</p>}
                   {isLoadingDetails ? (
                     <div className="py-8 text-center text-xs text-slate-400">Loading detection details…</div>
                   ) : jobDetections.length === 0 ? (
                     <EmptyState
                       icon={<Eye size={20} />}
-                      title={selectedJob.status === 'processing' ? 'Video review is in progress' : 'No candidate leads found'}
-                      description={selectedJob.status === 'processing'
-                        ? 'Detection events will appear here as the video frames are scanned.'
-                        : 'This job did not produce candidate leads above the configured similarity threshold.'}
+                      title={selectedJob.status === 'processing' || selectedJob.status === 'queued'
+                        ? 'Video review is in progress'
+                        : selectedJob.status === 'failed' ? 'Video processing failed' : 'No faces detected in sampled frames'}
+                      description={selectedJob.status === 'processing' || selectedJob.status === 'queued'
+                        ? 'Face observations and any candidate suggestions will appear as frames are scanned.'
+                        : selectedJob.status === 'failed' ? selectedJob.error || 'The processing job failed. Retry it to try again.'
+                          : 'No face observations were returned from the sampled frames.'}
                       className="bg-slate-50"
                     />
                   ) : (
                     <div className="grid gap-4 sm:grid-cols-2">
                       {jobDetections.map((detection) => {
-                        const sim = Math.round((detection.matchingConfidence || detection.detectionConfidence || 0) * 100);
+                        const isCandidateSuggestion = detection.matchingConfidence !== undefined;
+                        const sim = Math.round((detection.matchingConfidence ?? detection.detectionConfidence ?? 0) * 100);
                         const isHigh = detection.confidenceTier === 'HIGH';
 
                         return (
@@ -488,16 +589,17 @@ export const VideoAnalysisPage: React.FC = () => {
 
                             <div className="space-y-1">
                               <div className="flex items-center justify-between">
-                                <h4 className="text-xs font-bold text-slate-900">{detection.missingPersonName}</h4>
-                                <span
+                                <h4 className="text-xs font-bold text-slate-900">{detection.missingPersonName || 'Detected face'}</h4>
+                                {isCandidateSuggestion ? <span
                                   className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
                                     isHigh ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
                                   }`}
                                 >
-                                  {sim}% Similarity
-                                </span>
+                                  Suggestion · {sim}% similarity
+                                </span> : <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">YuNet {sim}%</span>}
                               </div>
-                              <p className="text-[11px] text-slate-500">Case ID: {detection.caseRef}</p>
+                              {detection.caseRef && <p className="text-[11px] text-slate-500">Case ID: {detection.caseRef}</p>}
+                              {detection.frameNumber !== undefined && <p className="text-[10px] text-slate-500">Source frame: {detection.frameNumber}</p>}
                               <p className="text-[10px] text-slate-400">
                                 Location: {detection.cameraLocation || 'Registered Station'}
                               </p>
@@ -507,12 +609,11 @@ export const VideoAnalysisPage: React.FC = () => {
                               <span className="text-[10px] font-medium text-slate-400">
                                 Status: {detection.reviewStatus}
                               </span>
-                              <a
-                                href="/matches"
-                                className="font-semibold text-[#1d5147] hover:underline flex items-center gap-1 text-[11px]"
-                              >
-                                Review Lead <ArrowUpRight size={12} />
-                              </a>
+                              {detection.frameOffset !== undefined && (
+                                <button type="button" onClick={() => { setSourceVideoOffset(detection.frameOffset ?? 0); setSourceVideoError(''); }} className="font-semibold text-[#1d5147] hover:underline flex items-center gap-1 text-[11px]">
+                                  Open source at {detection.frameTimestamp || `${detection.frameOffset.toFixed(2)}s`} <ArrowUpRight size={12} />
+                                </button>
+                              )}
                             </div>
                           </article>
                         );

@@ -12,11 +12,15 @@ export interface IDetectionEvent extends Document {
   cameraId?: string;
   cameraName?: string;
   videoJobId?: Types.ObjectId;
+  sourceVideoId?: string;
   sourceTimestamp: Date;
   processingTimestamp: Date;
   frameTimestamp?: string; // e.g. "00:03:15" for video
   frameOffset?: number; // seconds into video
+  frameNumber?: number;
   evidenceImageUrl?: string;
+  evidenceStorageKey?: string;
+  evidenceSha256?: string;
   boundingBox?: {
     x: number;
     y: number;
@@ -62,11 +66,15 @@ const DetectionEventSchema: Schema = new Schema(
     cameraId: { type: String, maxlength: 60 },
     cameraName: { type: String, maxlength: 200 },
     videoJobId: { type: Schema.Types.ObjectId, ref: 'VideoJob' },
+    sourceVideoId: { type: String, maxlength: 100, index: true },
     sourceTimestamp: { type: Date, required: true, index: true },
     processingTimestamp: { type: Date, required: true },
     frameTimestamp: { type: String, maxlength: 20 },
     frameOffset: { type: Number, min: 0 },
+    frameNumber: { type: Number, min: 0 },
     evidenceImageUrl: { type: String, maxlength: 1000 },
+    evidenceStorageKey: { type: String, maxlength: 200 },
+    evidenceSha256: { type: String, match: /^[a-f0-9]{64}$/i },
     boundingBox: {
       x: Number,
       y: Number,

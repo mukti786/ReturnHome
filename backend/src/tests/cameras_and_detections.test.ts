@@ -61,4 +61,24 @@ describe('Cameras & Live Detection Pipeline Tests', () => {
     expect(res.body.success).toBe(true);
     expect(Array.isArray(res.body.jobs)).toBe(true);
   });
+
+  it('GET /api/videos/:id/file should reject unauthenticated source video access', async () => {
+    const res = await request(app).get('/api/videos/private-job/file');
+    expect(res.status).toBe(401);
+  });
+
+  it('POST /api/videos/:id/retry should reject unauthenticated retries', async () => {
+    const res = await request(app).post('/api/videos/private-job/retry');
+    expect(res.status).toBe(401);
+  });
+
+  it('does not serve source videos through the generic uploads path', async () => {
+    const res = await request(app).get('/uploads/videos/cctv-private.mp4');
+    expect(res.status).toBe(404);
+  });
+
+  it('does not serve extracted CCTV frames through the generic uploads path', async () => {
+    const res = await request(app).get('/uploads/evidence/evd-video-private-f15.jpg');
+    expect(res.status).toBe(404);
+  });
 });
