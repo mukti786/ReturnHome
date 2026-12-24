@@ -96,7 +96,18 @@ describe('Sightings Workflow Tests', () => {
     expect(res.body.sighting).toBeDefined();
     expect(res.body.sighting.status).toBe('Pending Review');
     expect(res.body.sighting.locationSource).toBe('citizen_gps');
+    expect(res.body.sighting.statusHistory).toHaveLength(1);
     createdSightingId = res.body.sighting.sightingId;
+  });
+
+  it('POST /api/sightings should reject incomplete or invalid coordinate pairs', async () => {
+    if (!isMongoConnected || !testCaseRef) return;
+    const res = await request(app)
+      .post('/api/sightings')
+      .set('Cookie', citizenCookie)
+      .send({ caseRef: testCaseRef, location: 'Unverified location', notes: 'Observed movement.', latitude: 91 });
+    expect(res.status).toBe(400);
+    expect(res.body.success).toBe(false);
   });
 
   it('GET /api/sightings should list submitted sightings', async () => {

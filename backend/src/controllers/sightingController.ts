@@ -8,7 +8,6 @@ import { Sighting, SightingStatus } from '../models/Sighting';
 import { Case } from '../models/Case';
 import { AuditLog } from '../models/AuditLog';
 import { isMongoConnected } from '../config/db';
-import { memoryStore, saveToDisk } from '../store/memoryStore';
 import { createAndSendNotification } from '../utils/notificationService';
 
 const SIGHTINGS_UPLOAD_DIR = path.resolve(__dirname, '../../uploads/sightings');
@@ -71,33 +70,11 @@ export const createSighting = async (req: AuthRequest, res: Response) => {
     if (!location || !notes) {
       return res.status(400).json({ success: false, message: 'Location and detailed observation notes are required.' });
     }
-
-    if (!isMongoConnected) {
-      if (!memoryStore.sightings) memoryStore.sightings = [];
-      const newSighting: any = {
-        _id: `sighting-${Date.now()}-${randomUUID().slice(0, 6)}`,
-        sightingId: `SGT-${Date.now()}-${randomUUID().slice(0, 4).toUpperCase()}`,
-        caseRef: caseRef || 'MP-2026-0001',
-        location,
-        latitude: latitude ? Number(latitude) : 28.5708,
-        longitude: longitude ? Number(longitude) : 77.3271,
-        dateTimeSeen: dateTimeSeen || new Date().toISOString(),
-        notes,
-        clothingSeen: clothingSeen || '',
-        reporterName: reporterName || user.name,
-        reporterPhone: reporterPhone || '',
-        reporterEmail: reporterEmail || user.email,
-        reportedBy: user.id,
-        status: 'Under Review',
-        createdAt: new Date().toISOString()
-      };
-      memoryStore.sightings.unshift(newSighting);
-      try { saveToDisk(); } catch { /* ignore */ }
-      return res.status(201).json({
-        success: true,
-        sighting: newSighting,
-        message: 'Sighting reported successfully. An investigator will review the information.'
-      });
+    if (!isMongoConnected) return dbUnavailable(res);
+    const hasLatitude = latitude !== undefined && latitude !== '';
+    const hasLongitude = longitude !== undefined && longitude !== '';
+    if (hasLatitude !== hasLongitude || (hasLatitude && (!Number.isFinite(Number(latitude)) || Number(latitude) < -90 || Number(latitude) > 90)) || (hasLongitude && (!Number.isFinite(Number(longitude)) || Number(longitude) < -180 || Number(longitude) > 180))) {
+      return res.status(400).json({ success: false, message: 'Enter a valid latitude and longitude together, or leave both blank.' });
     }
 
     // Find the associated case
@@ -137,12 +114,13 @@ export const createSighting = async (req: AuthRequest, res: Response) => {
       photoUrl,
       dateTimeSeen: dateTimeSeen ? new Date(dateTimeSeen) : new Date(),
       location: location.trim(),
-      latitude: Number.isFinite(parsedLat) ? parsedLat : undefined,
-      longitude: Number.isFinite(parsedLng) ? parsedLng : undefined,
+      latitude: hasLatitude && Number.isFinite(parsedLat) ? parsedLat : undefined,
+      longitude: hasLongitude && Number.isFinite(parsedLng) ? parsedLng : undefined,
       locationSource: locationSource === 'citizen_gps' ? 'citizen_gps' : 'manual_entry',
       notes: notes.trim(),
       clothingSeen: clothingSeen ? clothingSeen.trim() : undefined,
-      status: 'Pending Review'
+      status: 'Pending Review',
+      statusHistory: [{ status: 'Pending Review', changedBy: user.id, changedByName: user.name, changedAt: new Date(), notes: 'Sighting submitted.' }]
     });
 
     // Append to case activityLog
@@ -194,37 +172,7 @@ export const getSightings = async (req: AuthRequest, res: Response) => {
 
     const { caseRef, caseId, status, search, page = 1, limit = 20 } = req.query;
 
-    if (!isMongoConnected) {
-      let list = memoryStore.sightings || [
-        {
-          _id: 'sighting-seed-1',
-          sightingId: 'SGT-2026-001',
-          caseRef: 'MP-2026-0001',
-          location: 'Botanical Garden Metro Gate 2, Noida',
-          latitude: 28.5644,
-          longitude: 77.3344,
-          dateTimeSeen: new Date(Date.now() - 86400000).toISOString(),
-          notes: 'Person resembling Aarav Sharma seen near the ticket counter around 4 PM.',
-          clothingSeen: 'Blue t-shirt, dark shorts',
-          reporterName: 'Sunita Sharma',
-          status: 'Under Review',
-          createdAt: new Date(Date.now() - 86400000).toISOString(),
-          caseId: { name: 'Aarav Sharma', caseId: 'MP-2026-0001', status: 'Active Investigation' }
-        }
-      ];
-      if (!memoryStore.sightings) memoryStore.sightings = list;
-      if (caseRef) list = list.filter((s: any) => s.caseRef === String(caseRef));
-      if (status) list = list.filter((s: any) => s.status === String(status));
-      if (search) {
-        const q = String(search).toLowerCase();
-        list = list.filter((s: any) =>
-          (s.location && s.location.toLowerCase().includes(q)) ||
-          (s.notes && s.notes.toLowerCase().includes(q)) ||
-          (s.caseRef && s.caseRef.toLowerCase().includes(q))
-        );
-      }
-      return res.json({ success: true, total: list.length, page: 1, limit: 20, sightings: list });
-    }
+    if (!isMongoConnected) return dbUnavailable(res);
 
     const filter: Record<string, any> = {};
 
@@ -285,12 +233,7 @@ export const getSightingById = async (req: AuthRequest, res: Response) => {
     const user = req.user;
     if (!user) return res.status(401).json({ success: false, message: 'Authentication required.' });
 
-    if (!isMongoConnected) {
-      const list = memoryStore.sightings || [];
-      const found = list.find((s: any) => s.sightingId === req.params.id || s._id === req.params.id);
-      if (!found) return res.status(404).json({ success: false, message: 'Sighting record not found.' });
-      return res.json({ success: true, sighting: found });
-    }
+    if (!isMongoConnected) return dbUnavailable(res);
 
     const sighting = await Sighting.findOne({
       $or: [{ sightingId: req.params.id }, { _id: req.params.id.match(/^[0-9a-fA-F]{24}$/) ? req.params.id : undefined }]
@@ -324,18 +267,7 @@ export const reviewSighting = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ success: false, message: 'Review status must be either "Verified" or "Rejected".' });
     }
 
-    if (!isMongoConnected) {
-      const list = memoryStore.sightings || [];
-      const found = list.find((s: any) => s.sightingId === req.params.id || s._id === req.params.id);
-      if (!found) return res.status(404).json({ success: false, message: 'Sighting record not found.' });
-      found.status = status;
-      found.reviewNotes = reviewNotes || '';
-      found.reviewedBy = user.id;
-      found.reviewedByName = user.name;
-      found.reviewedAt = new Date().toISOString();
-      try { saveToDisk(); } catch { /* ignore */ }
-      return res.json({ success: true, message: `Sighting marked as ${status}.`, sighting: found });
-    }
+    if (!isMongoConnected) return dbUnavailable(res);
 
     const sighting = await Sighting.findOne({
       $or: [{ sightingId: req.params.id }, { _id: req.params.id.match(/^[0-9a-fA-F]{24}$/) ? req.params.id : undefined }]
@@ -352,6 +284,8 @@ export const reviewSighting = async (req: AuthRequest, res: Response) => {
     }
     sighting.reviewedByName = user.name;
     sighting.reviewedAt = new Date();
+    if (!sighting.statusHistory) sighting.statusHistory = [];
+    sighting.statusHistory.push({ status, changedBy: user.id, changedByName: user.name, changedAt: sighting.reviewedAt, notes: reviewNotes || '' } as any);
     await sighting.save();
 
     // Update case activityLog & status if verified

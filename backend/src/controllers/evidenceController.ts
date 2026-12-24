@@ -2,14 +2,34 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/authMiddleware';
 import { DetectionEvent } from '../models/DetectionEvent';
 import { Case } from '../models/Case';
+import { AuditLog } from '../models/AuditLog';
 import { isMongoConnected } from '../config/db';
-import { memoryStore, saveToDisk } from '../store/memoryStore';
 import path from 'path';
 import fs from 'fs';
 import { canAccessCaseEvidence, resolveEvidenceFramePath, sha256File } from '../services/videoProcessing';
 
 function dbUnavailable(res: Response) {
   return res.status(503).json({ success: false, message: 'Database is unavailable. Please try again later.' });
+}
+
+async function recordEvidenceAccess(user: AuthRequest['user'], req: AuthRequest, id: string, action: string) {
+  if (!user || !isMongoConnected) return;
+  try {
+    await AuditLog.create({
+      userId: user.id,
+      userName: user.name,
+      userRole: user.role,
+      action,
+      resource: 'Evidence',
+      resourceId: id,
+      ipAddress: req.ip || req.socket.remoteAddress || 'unknown',
+      userAgent: req.get('user-agent') || '',
+      details: `${user.name} ${action === 'EVIDENCE_EXPORT' ? 'exported' : 'accessed'} evidence ${id}.`,
+      timestamp: new Date()
+    });
+  } catch (error: any) {
+    console.warn('[ReturnHome Evidence] Could not record evidence access:', error.message);
+  }
 }
 
 export interface UnifiedEvidenceItem {
@@ -63,51 +83,7 @@ export const getEvidence = async (req: AuthRequest, res: Response) => {
     const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 24));
 
-    if (!isMongoConnected) {
-      let list: UnifiedEvidenceItem[] = (memoryStore.matches || []).map((m: any) => ({
-        id: m.matchId,
-        evidenceType: 'detection_frame' as const,
-        caseRef: m.caseId,
-        missingPersonName: m.missingPersonName,
-        source: 'live_camera',
-        sourceLabel: 'Live Camera Feed',
-        imageUrl: m.detectedFrameUrl || m.evidenceImageUrl || m.missingPersonPhoto || '',
-        timestamp: new Date(m.timestamp || Date.now()),
-        location: m.location || 'Connaught Place Junction, New Delhi',
-        latitude: 28.6315,
-        longitude: 77.2167,
-        locationSource: 'camera_config',
-        confidence: m.similarityScore || 0.85,
-        confidenceTier: m.confidenceTier || 'HIGH',
-        boundingBox: m.boundingBox || { x: 120, y: 80, width: 140, height: 180 },
-        reviewStatus: m.status || 'Pending Review',
-        cameraId: m.cameraId || 'CAM-01',
-        cameraName: m.cameraName || 'CCTV Terminal North',
-        notes: m.notes || ''
-      }));
-
-      if (caseRef) list = list.filter(e => e.caseRef === String(caseRef));
-      if (reviewStatus && reviewStatus !== 'all') list = list.filter(e => e.reviewStatus === String(reviewStatus));
-      if (confidenceMin) list = list.filter(e => (e.confidence || 0) >= Number(confidenceMin));
-      if (search) {
-        const q = String(search).toLowerCase();
-        list = list.filter(e =>
-          (e.caseRef && e.caseRef.toLowerCase().includes(q)) ||
-          (e.missingPersonName && e.missingPersonName.toLowerCase().includes(q)) ||
-          (e.location && e.location.toLowerCase().includes(q))
-        );
-      }
-
-      const totalDetections = list.length;
-      const items = list.slice((pageNum - 1) * limitNum, pageNum * limitNum);
-      return res.json({
-        success: true,
-        total: totalDetections,
-        page: pageNum,
-        limit: limitNum,
-        evidence: items
-      });
-    }
+    if (!isMongoConnected) return dbUnavailable(res);
 
     // Detection query
     const detectionFilter: Record<string, any> = {};
@@ -199,30 +175,7 @@ export const getEvidenceById = async (req: AuthRequest, res: Response) => {
 
     const id = req.params.id;
 
-    if (!isMongoConnected) {
-      const match = (memoryStore.matches || []).find(m => m.matchId === id || String(m.id || m._id) === id);
-      if (!match) {
-        return res.status(404).json({ success: false, message: 'Evidence record not found.' });
-      }
-      return res.json({
-        success: true,
-        evidence: {
-          detectionId: match.matchId,
-          caseRef: match.caseId,
-          missingPersonName: match.missingPersonName,
-          source: 'live_camera',
-          cameraLocation: match.location || 'Local Station',
-          cameraId: match.cameraId,
-          cameraName: match.cameraName,
-          evidenceImageUrl: match.detectedFrameUrl || match.missingPersonPhoto || '',
-          matchingConfidence: match.similarityScore || 0.85,
-          confidenceTier: match.confidenceTier || 'HIGH',
-          reviewStatus: match.status || 'Pending Review',
-          reviewNotes: match.notes || '',
-          sourceTimestamp: match.timestamp || new Date().toISOString()
-        }
-      });
-    }
+    if (!isMongoConnected) return dbUnavailable(res);
 
     const detection = await DetectionEvent.findOne({
       $or: [{ detectionId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : undefined }]
@@ -239,6 +192,8 @@ export const getEvidenceById = async (req: AuthRequest, res: Response) => {
       }
     }
     if ((detection as any).evidenceRemovedAt) return res.status(410).json({ success: false, message: 'This evidence item was removed from active review.' });
+
+    await recordEvidenceAccess(user, req, detection.detectionId, 'EVIDENCE_VIEW');
 
     return res.json({
       success: true,
@@ -268,6 +223,7 @@ export const getEvidenceImage = async (req: AuthRequest, res: Response) => {
     if (detection.evidenceSha256 && sha256File(evidencePath) !== detection.evidenceSha256) {
       return res.status(409).json({ success: false, message: 'Evidence integrity check failed.' });
     }
+    await recordEvidenceAccess(req.user, req, detection.detectionId, 'EVIDENCE_IMAGE_VIEW');
     res.setHeader('Cache-Control', 'private, no-store');
     res.type('image/jpeg');
     return res.sendFile(evidencePath, (error) => {
@@ -286,25 +242,7 @@ export const exportEvidenceDossier = async (req: AuthRequest, res: Response) => 
 
     const id = req.params.id;
 
-    if (!isMongoConnected) {
-      const match = (memoryStore.matches || []).find(m => m.matchId === id);
-      if (!match) return res.status(404).json({ success: false, message: 'Evidence record not found.' });
-      const dossier = {
-        dossierId: `DOSSIER-${match.matchId}`,
-        generatedAt: new Date(),
-        generatedBy: user.name,
-        reviewerRole: user.role,
-        evidenceItem: {
-          id: match.matchId,
-          caseRef: match.caseId,
-          name: match.missingPersonName,
-          similarityScore: match.similarityScore,
-          reviewStatus: match.status
-        },
-        disclaimer: 'Official ReturnHome Evidence Dossier. Generated for authorized investigative use only.'
-      };
-      return res.json({ success: true, dossier });
-    }
+    if (!isMongoConnected) return dbUnavailable(res);
 
     const detection = await DetectionEvent.findOne({
       $or: [{ detectionId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : undefined }]
@@ -316,6 +254,8 @@ export const exportEvidenceDossier = async (req: AuthRequest, res: Response) => 
     const ownerId = (detection.caseId as any)?.createdBy ? String((detection.caseId as any).createdBy) : undefined;
     if (!canAccessCaseEvidence(user.role, user.id, ownerId)) return res.status(403).json({ success: false, message: 'Access denied to this evidence item.' });
     if ((detection as any).evidenceRemovedAt) return res.status(410).json({ success: false, message: 'This evidence item was removed from active review.' });
+
+    await recordEvidenceAccess(user, req, detection.detectionId, 'EVIDENCE_EXPORT');
 
     const dossier = {
       dossierId: `DOSSIER-${detection.detectionId}`,

@@ -39,6 +39,9 @@ export const MapViewPage: React.FC = () => {
   const [selectedMarkerId, setSelectedMarkerId] = useState<string>('');
 
   const [typeFilter, setTypeFilter] = useState<'all' | 'case_last_seen' | 'sighting' | 'camera'>('all');
+  const [caseFilter, setCaseFilter] = useState(caseIdParam);
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [mapMode, setMapMode] = useState<'satellite' | 'street' | 'hybrid'>('street');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -147,9 +150,19 @@ export const MapViewPage: React.FC = () => {
   }, [cases, sightings, cameras]);
 
   const filteredMarkers = useMemo(() => {
-    if (typeFilter === 'all') return allMarkers;
-    return allMarkers.filter((m) => m.type === typeFilter);
-  }, [allMarkers, typeFilter]);
+    return allMarkers.filter((marker) => {
+      if (typeFilter !== 'all' && marker.type !== typeFilter) return false;
+      if (caseFilter && marker.caseRef !== caseFilter) return false;
+      if (dateFrom || dateTo) {
+        if (!marker.timestamp) return false;
+        const time = new Date(marker.timestamp).getTime();
+        if (!Number.isFinite(time)) return false;
+        if (dateFrom && time < new Date(`${dateFrom}T00:00:00`).getTime()) return false;
+        if (dateTo && time > new Date(`${dateTo}T23:59:59`).getTime()) return false;
+      }
+      return true;
+    });
+  }, [allMarkers, typeFilter, caseFilter, dateFrom, dateTo]);
 
   const selectedMarker = allMarkers.find((m) => m.id === selectedMarkerId) || allMarkers[0] || null;
 
@@ -292,6 +305,17 @@ export const MapViewPage: React.FC = () => {
                 <option value="sighting">Citizen GPS Sightings</option>
                 <option value="camera">Surveillance Cameras</option>
               </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="sr-only" htmlFor="map-case-filter">Filter by case</label>
+              <select id="map-case-filter" value={caseFilter} onChange={(event) => setCaseFilter(event.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800">
+                <option value="">All cases</option>
+                {cases.map((item) => <option key={item.caseId} value={item.caseId}>{item.caseId}</option>)}
+              </select>
+              <label className="sr-only" htmlFor="map-date-from">Events from</label>
+              <input id="map-date-from" type="date" value={dateFrom} onChange={(event) => setDateFrom(event.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800" />
+              <label className="sr-only" htmlFor="map-date-to">Events through</label>
+              <input id="map-date-to" type="date" value={dateTo} onChange={(event) => setDateTo(event.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800" />
             </div>
           </header>
 

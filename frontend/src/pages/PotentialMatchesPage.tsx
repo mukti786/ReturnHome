@@ -119,10 +119,10 @@ export const PotentialMatchesPage: React.FC = () => {
                   className="w-full bg-slate-100 border border-slate-200 rounded-xl px-3.5 py-2 text-xs text-slate-900 font-semibold focus:border-cyan-500 focus:bg-white"
                 >
                   <option value="All">All Statuses</option>
-                  <option value="Pending Review">Pending Review</option>
-                  <option value="Accepted Lead">Accepted Lead</option>
+                  <option value="Pending Review">Awaiting review</option>
+                  <option value="Accepted Lead">Needs further investigation</option>
                   <option value="Rejected">Rejected</option>
-                  <option value="Verified">Verified</option>
+                  <option value="Escalated">Escalated for authorized review</option>
                 </select>
               </div>
 
@@ -134,10 +134,9 @@ export const PotentialMatchesPage: React.FC = () => {
                   className="w-full bg-slate-100 border border-slate-200 rounded-xl px-3.5 py-2 text-xs text-slate-900 font-semibold focus:border-cyan-500 focus:bg-white"
                 >
                   <option value="All">All Cameras</option>
-                  <option value="CAM-01">CAM-01 — Railway Station Gate 3</option>
-                  <option value="CAM-02">CAM-02 — ISBT Concourse</option>
-                  <option value="CAM-03">CAM-03 — CP Roundabout</option>
-                  <option value="CAM-04">CAM-04 — Metro Station Exit</option>
+                  {[...new Map(matches.filter((match) => match.cameraId).map((match) => [match.cameraId, match.cameraName])).entries()].map(([cameraId, cameraName]) => (
+                    <option key={cameraId} value={cameraId}>{cameraId}{cameraName ? ` — ${cameraName}` : ''}</option>
+                  ))}
                 </select>
               </div>
 

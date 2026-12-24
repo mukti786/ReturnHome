@@ -23,6 +23,7 @@ export interface ISighting extends Document {
   reviewedBy?: mongoose.Types.ObjectId;
   reviewedByName?: string;
   reviewedAt?: Date;
+  statusHistory: Array<{ status: SightingStatus; changedBy?: string; changedByName: string; changedAt: Date; notes?: string }>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -124,7 +125,14 @@ const sightingSchema = new Schema<ISighting>(
     },
     reviewedAt: {
       type: Date
-    }
+    },
+    statusHistory: [{
+      status: { type: String, enum: ['Pending Review', 'Verified', 'Rejected'], required: true },
+      changedBy: { type: String, maxlength: 100 },
+      changedByName: { type: String, required: true, maxlength: 160 },
+      changedAt: { type: Date, required: true },
+      notes: { type: String, maxlength: 4000 }
+    }],
   },
   {
     timestamps: true

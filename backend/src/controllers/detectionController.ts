@@ -150,50 +150,17 @@ export const listDetections = async (req: AuthRequest, res: Response) => {
   try {
     const { caseId: caseRef, source, reviewStatus, page = 1, limit = 20 } = req.query;
 
-    if (!isMongoConnected) {
-      let list = (memoryStore.matches || []).map((m: any) => ({
-        detectionId: m.matchId,
-        caseRef: m.caseId,
-        missingPersonName: m.missingPersonName,
-        missingPersonPhoto: m.missingPersonPhoto,
-        source: 'live_camera',
-        cameraId: m.cameraId,
-        cameraName: m.cameraName,
-        cameraLocation: m.location,
-        sourceTimestamp: m.timestamp,
-        processingTimestamp: m.timestamp,
-        evidenceImageUrl: m.detectedFrameUrl || m.missingPersonPhoto || '',
-        detectionConfidence: m.similarityScore || 0.85,
-        matchingConfidence: m.similarityScore || 0.85,
-        confidenceTier: m.confidenceTier || 'HIGH',
-        reviewStatus: m.status || 'Pending Review',
-        reviewNotes: m.notes || '',
-        faceQuality: { overall_quality: 0.91, blur_score: 0.88, lighting_score: 0.94, pose_angle: 0.05 }
-      }));
-
-      if (caseRef) list = list.filter(d => d.caseRef === String(caseRef));
-      if (reviewStatus && reviewStatus !== 'All') list = list.filter(d => d.reviewStatus === String(reviewStatus));
-
-      const total = list.length;
-      const p = Math.max(1, Number(page));
-      const l = Math.max(1, Number(limit));
-      const detections = list.slice((p - 1) * l, p * l);
-
-      return res.json({
-        success: true,
-        total,
-        page: p,
-        limit: l,
-        detections,
-        disclaimer: 'Detection events are unverified candidate leads requiring human investigator review.'
-      });
-    }
+    if (!isMongoConnected) return dbUnavailable(res);
 
     const filter: Record<string, any> = {};
 
     if (caseRef) filter.caseRef = caseRef;
     if (source) filter.source = source;
     if (reviewStatus && reviewStatus !== 'All') filter.reviewStatus = reviewStatus;
+    if (!['Admin', 'Investigator', 'Analyst'].includes(req.user?.role || '')) {
+      const ownedCases = await Case.find({ createdBy: req.user?.id }).select('caseId').lean();
+      filter.caseRef = { $in: ownedCases.map((item: any) => item.caseId) };
+    }
 
     const total = await DetectionEvent.countDocuments(filter);
     const detections = await DetectionEvent.find(filter)

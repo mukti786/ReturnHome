@@ -1,23 +1,26 @@
-import { Request, Response } from 'express';
-import { memoryStore, saveToDisk } from '../store/memoryStore';
+import { Response } from 'express';
 import { AuthRequest } from '../middleware/authMiddleware';
 import { isMongoConnected } from '../config/db';
 import { DetectionEvent } from '../models/DetectionEvent';
 import { Case } from '../models/Case';
 import { AuditLog } from '../models/AuditLog';
 
-export const getMatches = async (req: Request, res: Response) => {
+export const getMatches = async (req: AuthRequest, res: Response) => {
   try {
     const { status, caseId, minScore, cameraId } = req.query;
 
     let matches: any[] = [];
 
     if (isMongoConnected) {
-      const filter: Record<string, any> = {};
+      const filter: Record<string, any> = { matchingConfidence: { $exists: true }, evidenceRemovedAt: { $exists: false } };
       if (status && status !== 'All') filter.reviewStatus = status;
       if (caseId) filter.caseRef = caseId;
       if (cameraId && cameraId !== 'All') filter.cameraId = cameraId;
       if (minScore) filter.matchingConfidence = { $gte: Number(minScore) };
+      if (!['Admin', 'Investigator', 'Analyst'].includes(req.user?.role || '')) {
+        const ownedCases = await Case.find({ createdBy: req.user?.id }).select('caseId').lean();
+        filter.caseRef = { $in: ownedCases.map((item: any) => item.caseId) };
+      }
 
       const detections = await DetectionEvent.find(filter)
         .sort({ matchingConfidence: -1, sourceTimestamp: -1 })
@@ -33,38 +36,21 @@ export const getMatches = async (req: Request, res: Response) => {
         cameraId: d.cameraId || '',
         cameraName: d.cameraName || '',
         location: d.cameraLocation || '',
-        latitude: d.latitude || 28.6139,
-        longitude: d.longitude || 77.2090,
-        timestamp: d.sourceTimestamp ? new Date(d.sourceTimestamp).toISOString() : new Date().toISOString(),
-        similarityScore: d.matchingConfidence || d.detectionConfidence || 0,
-        confidenceTier: d.confidenceTier || 'MEDIUM',
+        latitude: d.latitude,
+        longitude: d.longitude,
+        timestamp: d.sourceTimestamp ? new Date(d.sourceTimestamp).toISOString() : undefined,
+        similarityScore: d.matchingConfidence,
+        confidenceTier: d.confidenceTier,
         trackingId: d.trackingId || '',
         status: d.reviewStatus || 'Pending Review',
         reviewedBy: d.reviewedByName,
         reviewedAt: d.reviewedAt ? new Date(d.reviewedAt).toISOString() : undefined,
         notes: d.reviewNotes || '',
-        createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : new Date().toISOString()
+        createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : undefined
       }));
     }
-
-    // Include memoryStore items if not already in matches
-    const existingIds = new Set(matches.map(m => m.matchId));
-    let storeFiltered = [...memoryStore.matches].filter(m => !existingIds.has(m.matchId));
-
-    if (status && status !== 'All') {
-      storeFiltered = storeFiltered.filter(m => m.status === status);
-    }
-    if (caseId) {
-      storeFiltered = storeFiltered.filter(m => m.caseId === caseId);
-    }
-    if (cameraId && cameraId !== 'All') {
-      storeFiltered = storeFiltered.filter(m => m.cameraId === cameraId);
-    }
-    if (minScore) {
-      storeFiltered = storeFiltered.filter(m => m.similarityScore >= Number(minScore));
-    }
-
-    const allMatches = [...matches, ...storeFiltered].sort((a, b) => b.similarityScore - a.similarityScore);
+    if (!isMongoConnected) return res.status(503).json({ success: false, message: 'Candidate review data is unavailable while the database is offline.' });
+    const allMatches = matches.sort((a, b) => b.similarityScore - a.similarityScore);
 
     return res.json({
       success: true,
@@ -77,7 +63,7 @@ export const getMatches = async (req: Request, res: Response) => {
   }
 };
 
-export const getMatchById = async (req: Request, res: Response) => {
+export const getMatchById = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
 
@@ -86,7 +72,7 @@ export const getMatchById = async (req: Request, res: Response) => {
 
     if (isMongoConnected) {
       const filter = id.match(/^[0-9a-fA-F]{24}$/) ? { _id: id } : { detectionId: id };
-      const d = await DetectionEvent.findOne(filter).lean();
+      const d = await DetectionEvent.findOne({ ...filter, matchingConfidence: { $exists: true }, evidenceRemovedAt: { $exists: false } }).lean();
       if (d) {
         match = {
           matchId: (d as any).detectionId,
@@ -97,11 +83,11 @@ export const getMatchById = async (req: Request, res: Response) => {
           cameraId: (d as any).cameraId || '',
           cameraName: (d as any).cameraName || '',
           location: (d as any).cameraLocation || '',
-          latitude: (d as any).latitude || 28.6139,
-          longitude: (d as any).longitude || 77.2090,
+          latitude: (d as any).latitude,
+          longitude: (d as any).longitude,
           timestamp: (d as any).sourceTimestamp,
-          similarityScore: (d as any).matchingConfidence || (d as any).detectionConfidence || 0,
-          confidenceTier: (d as any).confidenceTier || 'MEDIUM',
+          similarityScore: (d as any).matchingConfidence,
+          confidenceTier: (d as any).confidenceTier,
           trackingId: (d as any).trackingId || '',
           status: (d as any).reviewStatus || 'Pending Review',
           reviewedBy: (d as any).reviewedByName,
@@ -117,15 +103,13 @@ export const getMatchById = async (req: Request, res: Response) => {
       }
     }
 
-    if (!match) {
-      match = memoryStore.matches.find(m => m.matchId === id || m._id === id);
-      if (match) {
-        relatedCase = memoryStore.cases.find(c => c.caseId === match.caseId);
-      }
-    }
+    if (!isMongoConnected) return res.status(503).json({ success: false, message: 'Candidate review data is unavailable while the database is offline.' });
 
     if (!match) {
       return res.status(404).json({ success: false, message: 'Candidate match record not found.' });
+    }
+    if (!['Admin', 'Investigator', 'Analyst'].includes(req.user?.role || '')) {
+      if (!relatedCase || String(relatedCase.createdBy) !== req.user?.id) return res.status(403).json({ success: false, message: 'Access denied.' });
     }
 
     return res.json({
@@ -154,6 +138,7 @@ export const reviewMatch = async (req: AuthRequest, res: Response) => {
     if (!notes || notes.length > 4000) {
       return res.status(400).json({ success: false, message: 'Enter review notes (up to 4,000 characters) before saving this decision.' });
     }
+    if (!isMongoConnected) return res.status(503).json({ success: false, message: 'Candidate review data is unavailable while the database is offline.' });
 
     const reviewerName = req.user?.name || 'Authorized Investigator';
     let updatedMatch: any = null;
@@ -161,7 +146,7 @@ export const reviewMatch = async (req: AuthRequest, res: Response) => {
     if (isMongoConnected) {
       const filter = id.match(/^[0-9a-fA-F]{24}$/) ? { _id: id } : { detectionId: id };
       const d = await DetectionEvent.findOneAndUpdate(
-        filter,
+        { ...filter, matchingConfidence: { $exists: true }, evidenceRemovedAt: { $exists: false } },
         {
           reviewStatus: status,
           reviewedBy: req.user?.id,
@@ -173,21 +158,16 @@ export const reviewMatch = async (req: AuthRequest, res: Response) => {
       ).lean();
 
       if (d) {
-        // Update case status if Accepted Lead or Verified
-        if (status === 'Accepted Lead' || status === 'Verified') {
-          const newStatus = status === 'Verified' ? 'Match Under Verification' : 'Potential Sighting';
-          const caseFilter = (d as any).caseId ? { _id: (d as any).caseId } : { caseId: (d as any).caseRef };
+        const caseFilter = (d as any).caseId ? { _id: (d as any).caseId } : { caseId: (d as any).caseRef };
+        if ((d as any).caseId || (d as any).caseRef) {
           await Case.findOneAndUpdate(caseFilter, {
-            status: newStatus,
-            $push: {
-              activityLog: {
-                timestamp: new Date(),
-                userId: req.user?.id || 'system',
-                userName: reviewerName,
-                action: 'Match Reviewed',
-                description: `Candidate lead ${(d as any).detectionId} reviewed: ${status}. Notes: ${notes}`
-              }
-            }
+            $push: { activityLog: {
+              timestamp: new Date(),
+              userId: req.user?.id || 'system',
+              userName: reviewerName,
+              action: 'Candidate Review Recorded',
+              description: `Candidate suggestion ${(d as any).detectionId} review status: ${status}. Notes: ${notes}`
+            } }
           });
         }
 
@@ -213,47 +193,6 @@ export const reviewMatch = async (req: AuthRequest, res: Response) => {
           notes
         };
       }
-    }
-
-    // Update in memoryStore as well if present
-    const matchIndex = memoryStore.matches.findIndex(m => m.matchId === id || m._id === id);
-    if (matchIndex !== -1) {
-      const match = memoryStore.matches[matchIndex];
-      match.status = status;
-      match.reviewedBy = reviewerName;
-      match.reviewedAt = new Date().toISOString();
-      match.notes = notes;
-      memoryStore.matches[matchIndex] = match;
-
-      const caseIndex = memoryStore.cases.findIndex(c => c.caseId === match.caseId);
-      if (caseIndex !== -1 && (status === 'Accepted Lead' || status === 'Verified')) {
-        memoryStore.cases[caseIndex].status = 'Potential Match';
-      }
-
-      memoryStore.timeline.unshift({
-        id: `evt-${Date.now()}`,
-        caseId: match.caseId,
-        timestamp: new Date().toISOString(),
-        user: reviewerName,
-        action: 'Investigator Match Review',
-        description: `Candidate Match ${match.matchId} marked as '${status}'. Notes: ${match.notes}`
-      });
-
-      memoryStore.auditLogs.unshift({
-        id: `log-${Date.now()}`,
-        userId: req.user?.id || 'usr-admin-1',
-        userName: reviewerName,
-        userRole: req.user?.role || 'Admin',
-        action: 'MATCH_VERIFY',
-        resource: 'Matches',
-        resourceId: match.matchId,
-        ipAddress: req.ip || '127.0.0.1',
-        details: `Match ${match.matchId} reviewed. Status: ${status}.`,
-        timestamp: new Date().toISOString()
-      });
-
-      try { saveToDisk(); } catch { /* ignore */ }
-      if (!updatedMatch) updatedMatch = match;
     }
 
     if (!updatedMatch) {
