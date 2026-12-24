@@ -8,7 +8,6 @@ import fs from 'fs';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import multer from 'multer';
-import { randomUUID } from 'crypto';
 import { connectDB, isMongoConnected } from './config/db';
 
 import authRoutes from './routes/authRoutes';
@@ -20,6 +19,7 @@ import auditRoutes from './routes/auditRoutes';
 import publicReportRoutes from './routes/publicReportRoutes';
 import detectionRoutes from './routes/detectionRoutes';
 import cameraRoutes from './routes/cameraRoutes';
+import cameraSessionRoutes from './routes/cameraSessionRoutes';
 import sightingRoutes from './routes/sightingRoutes';
 import notificationRoutes from './routes/notificationRoutes';
 import evidenceRoutes from './routes/evidenceRoutes';
@@ -27,8 +27,7 @@ import { protect } from './middleware/authMiddleware';
 import { AIService } from './services/aiService';
 import { UserService } from './services/userService';
 import bcrypt from 'bcryptjs';
-import { Case } from './models/Case';
-import { DetectionEvent } from './models/DetectionEvent';
+import { CameraSession } from './models/CameraSession';
 import { resumeQueuedVideoJobs } from './controllers/videoController';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
@@ -116,7 +115,7 @@ app.use('/api/auth/register', authLimiter);
 // Serve static uploads
 app.use('/uploads/videos', (_req, res) => res.status(404).json({ success: false, message: 'Use the authorized video playback endpoint.' }));
 app.use('/uploads/evidence', (req, res, next) => {
-  if (/^evd-video-/i.test(path.basename(req.path))) {
+  if (/^(?:evd-video-|live-frame-)/i.test(path.basename(req.path))) {
     return res.status(404).json({ success: false, message: 'Use the authorized evidence endpoint.' });
   }
   return next();
@@ -131,9 +130,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// Real-time camera de-duplication cache: track last alert timestamp per caseId
-const recentAlerts = new Map<string, number>();
-
 // Socket.IO Connection & Streaming Event
 io.on('connection', (socket) => {
   console.log(`[ReturnHome Socket] Client connected: ${socket.id}`);
@@ -146,6 +142,7 @@ io.on('connection', (socket) => {
     cameraName?: string;
     cameraLocation?: string;
     threshold?: number;
+    cameraSessionId?: string;
   }) => {
     try {
       if (!payload?.frameBase64) return;
@@ -158,36 +155,23 @@ io.on('connection', (socket) => {
       const tempFramePath = path.join(tempDir, `stream-${socket.id}-${Date.now()}.jpg`);
       fs.writeFileSync(tempFramePath, buffer);
 
-      // Load active case embeddings
-      let registeredPersons: any[] = [];
-      if (isMongoConnected) {
-        const activeCases = await Case.find({
-          status: { $nin: ['Located', 'Closed'] },
-          faceEmbedding: { $exists: true, $not: { $size: 0 } }
-        }).select('caseId name faceEmbedding photos').lean();
-
-        registeredPersons = activeCases
-          .filter((c: any) => Array.isArray(c.faceEmbedding) && c.faceEmbedding.length === 512)
-          .map((c: any) => ({
-            case_id: c.caseId,
-            name: c.name,
-            embedding: c.faceEmbedding,
-            photo_url: c.photos?.[0] || null
-          }));
-      }
+      const session = payload.cameraSessionId && isMongoConnected
+        ? await CameraSession.findOne({ sessionId: payload.cameraSessionId, status: 'active' }).select('cameraId cameraName cameraLocation').lean()
+        : null;
 
       const threshold = payload.threshold || 0.65;
-      const cameraId = payload.cameraId || 'LIVE-BROWSER';
-      const cameraName = payload.cameraName || 'Browser Camera Feed';
-      const cameraLocation = payload.cameraLocation || 'Local Station';
+      const cameraId = session?.cameraId || payload.cameraId || 'LIVE-BROWSER';
+      const cameraName = session?.cameraName || payload.cameraName || 'Browser Camera Feed';
+      const cameraLocation = session?.cameraLocation || payload.cameraLocation || 'Local Station';
 
       const result = await AIService.processFrame(
         tempFramePath,
-        registeredPersons,
+        [],
         cameraId,
         cameraName,
         cameraLocation,
-        threshold
+        threshold,
+        false
       );
 
       try { fs.unlinkSync(tempFramePath); } catch { /* ignore */ }
@@ -202,53 +186,6 @@ io.on('connection', (socket) => {
         timestamp: new Date().toISOString()
       });
 
-      // Save matches and broadcast alerts if not duplicate in the last 30 seconds
-      for (const match of result.candidateMatches) {
-        const lastAlertTime = recentAlerts.get(match.caseId) || 0;
-        const now = Date.now();
-        const isDuplicate = (now - lastAlertTime) < 30000;
-
-        if (!isDuplicate && isMongoConnected) {
-          recentAlerts.set(match.caseId, now);
-
-          const eventId = `DET-LIVE-${Date.now()}-${randomUUID().slice(0, 6).toUpperCase()}`;
-          const relatedCase = await Case.findOne({ caseId: match.caseId }).select('_id caseId').lean();
-
-          await DetectionEvent.create({
-            detectionId: eventId,
-            caseId: relatedCase?._id,
-            caseRef: match.caseId,
-            source: 'live_camera',
-            cameraId: match.cameraId,
-            cameraName: match.cameraName,
-            sourceTimestamp: new Date(match.timestamp || Date.now()),
-            processingTimestamp: new Date(),
-            evidenceImageUrl: match.detectedFrameUrl,
-            boundingBox: match.boundingBox,
-            detectionConfidence: match.similarityScore || 0,
-            matchingConfidence: match.similarityScore,
-            confidenceTier: match.confidenceTier,
-            cameraLocation,
-            locationSource: 'camera_config',
-            missingPersonName: match.missingPersonName,
-            missingPersonPhoto: match.missingPersonPhoto,
-            trackingId: match.trackingId,
-            reviewStatus: 'Pending Review',
-            faceQuality: match.faceQuality
-          }).catch(err => console.warn('[ReturnHome Socket] Failed to save detection:', err.message));
-
-          io.emit('detection:new', {
-            detectionId: eventId,
-            caseId: match.caseId,
-            missingPersonName: match.missingPersonName,
-            similarityScore: match.similarityScore,
-            confidenceTier: match.confidenceTier,
-            cameraId: match.cameraId,
-            cameraName: match.cameraName,
-            evidenceImageUrl: match.detectedFrameUrl
-          });
-        }
-      }
     } catch (err: any) {
       socket.emit('camera:stream_result', { requestId: payload.requestId, success: false, error: err.message });
     }
@@ -285,6 +222,7 @@ app.use('/api/matches', matchRoutes);
 app.use('/api/videos', videoRoutes);
 app.use('/api/detections', detectionRoutes);
 app.use('/api/cameras', cameraRoutes);
+app.use('/api/camera-sessions', cameraSessionRoutes);
 app.use('/api/sightings', sightingRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/evidence', evidenceRoutes);

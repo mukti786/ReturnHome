@@ -433,16 +433,16 @@ async def process_frame(
     camera_location: str = Form(...),
     min_confidence: float = Form(0.65),
     registered_data: str = Form("[]"),
-    frame: UploadFile = File(...)
+    frame: UploadFile = File(...),
+    detect_only: bool = Form(False)
 ):
     """
     Real-time frame ingestion endpoint for CCTV streams and live browser webcams.
     - Decodes incoming frame
     - Detects all faces using YuNet
-    - Extracts 512-dim embedding for each face
-    - Computes real cosine similarity against registered missing person database
-    - When similarity >= min_confidence, draws bounding boxes, crops face, saves marked evidence snapshot to disk
-    - Returns candidate match event for database storage and live alert
+    - Returns every YuNet face box and quality result
+    - Optionally computes experimental generic image-feature suggestions for legacy callers
+    - Supports detection-only sessions that never create identity suggestions
     """
     registered_persons = parse_registered_data(registered_data)
     if not 0 <= min_confidence <= 1:
@@ -456,6 +456,8 @@ async def process_frame(
     matched_events = []
     
     for i, face in enumerate(faces):
+        if detect_only:
+            continue
         face_emb = extract_resnet_embedding(face["crop"])
         
         # Compare against registered cases
@@ -516,7 +518,7 @@ async def process_frame(
         "success": True,
         "faces_detected": len(faces),
         "detected_faces": [
-            {"bounding_box": face["box"], "confidence": face["confidence"]}
+            {"bounding_box": face["box"], "confidence": face["confidence"], "face_quality": face["quality"]}
             for face in faces
         ],
         "matches_found": len(matched_events),

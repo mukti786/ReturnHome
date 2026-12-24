@@ -154,6 +154,11 @@ export interface DetectionEvent {
   source: 'live_camera' | 'video_upload' | 'manual_upload';
   videoJobId?: string;
   sourceVideoId?: string;
+  cameraSessionId?: string;
+  manualCapture?: boolean;
+  detectedFaceCount?: number;
+  sessionTrackingIds?: string[];
+  capturedFaces?: Array<{ trackingId?: string; boundingBox: { x: number; y: number; width: number; height: number }; confidence?: number }>;
   cameraId?: string;
   cameraName?: string;
   sourceTimestamp: string;
@@ -162,6 +167,8 @@ export interface DetectionEvent {
   frameOffset?: number;
   frameNumber?: number;
   evidenceSha256?: string;
+  evidenceRemovedAt?: string;
+  evidenceRemovedByName?: string;
   evidenceImageUrl?: string;
   boundingBox?: { x: number; y: number; width: number; height: number };
   detectionConfidence: number;
@@ -178,6 +185,28 @@ export interface DetectionEvent {
   reviewedByName?: string;
   reviewedAt?: string;
   reviewNotes?: string;
+}
+
+export interface CameraSessionRecord {
+  _id: string;
+  sessionId: string;
+  cameraId: string;
+  cameraName: string;
+  cameraLocation: string;
+  caseRef?: string;
+  status: 'active' | 'paused' | 'stopped';
+  startedAt: string;
+  endedAt?: string;
+}
+
+export interface CameraObservationRecord {
+  observationId: string;
+  trackingId: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  durationMs: number;
+  confidence: number;
+  qualityWarnings: string[];
 }
 
 export interface CameraFeed {

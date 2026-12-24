@@ -50,6 +50,15 @@ export function createVideoDetectionId(videoJobId: string, frameNumber: number, 
   return `DET-VID-${crypto.createHash('sha256').update(key).digest('hex').slice(0, 40).toUpperCase()}`;
 }
 
+export function createCameraCaptureDetectionId(sessionId: string, captureKey: string): string {
+  return `DET-CAP-${crypto.createHash('sha256').update(`${sessionId}:${captureKey}`).digest('hex').slice(0, 40).toUpperCase()}`;
+}
+
+export function canTransitionCameraSession(current: string, next: string): boolean {
+  if (!['active', 'paused', 'stopped'].includes(current) || !['active', 'paused', 'stopped'].includes(next)) return false;
+  return current !== 'stopped' || next === 'stopped';
+}
+
 export function canAccessVideoJob(role: string, userId: string, uploadedBy: string): boolean {
   return ['Admin', 'Investigator', 'Analyst'].includes(role) || userId === uploadedBy;
 }

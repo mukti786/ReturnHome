@@ -40,6 +40,9 @@ export interface UnifiedEvidenceItem {
   sourceVideoId?: string;
   frameNumber?: number;
   evidenceSha256?: string;
+  cameraSessionId?: string;
+  manualCapture?: boolean;
+  detectedFaceCount?: number;
 }
 
 export const getEvidence = async (req: AuthRequest, res: Response) => {
@@ -108,6 +111,7 @@ export const getEvidence = async (req: AuthRequest, res: Response) => {
 
     // Detection query
     const detectionFilter: Record<string, any> = {};
+    detectionFilter.evidenceRemovedAt = { $exists: false };
     if (caseRef) detectionFilter.caseRef = String(caseRef);
     if (reviewStatus && reviewStatus !== 'all') detectionFilter.reviewStatus = String(reviewStatus);
     if (confidenceMin) detectionFilter.detectionConfidence = { $gte: Number(confidenceMin) };
@@ -148,7 +152,7 @@ export const getEvidence = async (req: AuthRequest, res: Response) => {
       caseRef: d.caseRef,
       missingPersonName: d.missingPersonName,
       source: d.source,
-      sourceLabel: d.source === 'live_camera' ? 'Live Camera Feed' : 'Recorded Video Footage',
+      sourceLabel: d.manualCapture ? 'Investigator Snapshot' : d.source === 'live_camera' ? 'Live Camera Feed' : 'Recorded Video Footage',
       imageUrl: d.evidenceImageUrl,
       timestamp: d.processingTimestamp || d.sourceTimestamp,
       location: d.cameraLocation,
@@ -169,7 +173,10 @@ export const getEvidence = async (req: AuthRequest, res: Response) => {
       videoJobId: d.videoJobId ? String(d.videoJobId) : undefined,
       sourceVideoId: d.sourceVideoId,
       frameNumber: d.frameNumber,
-      evidenceSha256: d.evidenceSha256
+      evidenceSha256: d.evidenceSha256,
+      cameraSessionId: d.cameraSessionId,
+      manualCapture: d.manualCapture,
+      detectedFaceCount: d.detectedFaceCount
     }));
 
     return res.json({
@@ -224,7 +231,6 @@ export const getEvidenceById = async (req: AuthRequest, res: Response) => {
     if (!detection) {
       return res.status(404).json({ success: false, message: 'Evidence record not found.' });
     }
-
     const isInvestigatorOrAdmin = ['Admin', 'Investigator', 'Analyst'].includes(user.role);
     if (!isInvestigatorOrAdmin) {
       const targetCase = detection.caseId as any;
@@ -232,6 +238,7 @@ export const getEvidenceById = async (req: AuthRequest, res: Response) => {
         return res.status(403).json({ success: false, message: 'Access denied to this evidence item.' });
       }
     }
+    if ((detection as any).evidenceRemovedAt) return res.status(410).json({ success: false, message: 'This evidence item was removed from active review.' });
 
     return res.json({
       success: true,
@@ -248,11 +255,11 @@ export const getEvidenceImage = async (req: AuthRequest, res: Response) => {
     if (!isMongoConnected) return dbUnavailable(res);
     const detection = await DetectionEvent.findOne({ detectionId: req.params.id }).populate('caseId').lean() as any;
     if (!detection) return res.status(404).json({ success: false, message: 'Evidence image not found.' });
-
     const ownerId = detection.caseId?.createdBy ? String(detection.caseId.createdBy) : undefined;
     if (!canAccessCaseEvidence(req.user.role, req.user.id, ownerId)) {
       return res.status(403).json({ success: false, message: 'Access denied to this evidence image.' });
     }
+    if (detection.evidenceRemovedAt) return res.status(410).json({ success: false, message: 'This evidence item was removed from active review.' });
 
     const evidenceDirectory = path.resolve(__dirname, '../../uploads/evidence');
     if (!detection.evidenceStorageKey) return res.status(404).json({ success: false, message: 'Evidence image is no longer available.' });
@@ -306,6 +313,9 @@ export const exportEvidenceDossier = async (req: AuthRequest, res: Response) => 
     if (!detection) {
       return res.status(404).json({ success: false, message: 'Evidence record not found.' });
     }
+    const ownerId = (detection.caseId as any)?.createdBy ? String((detection.caseId as any).createdBy) : undefined;
+    if (!canAccessCaseEvidence(user.role, user.id, ownerId)) return res.status(403).json({ success: false, message: 'Access denied to this evidence item.' });
+    if ((detection as any).evidenceRemovedAt) return res.status(410).json({ success: false, message: 'This evidence item was removed from active review.' });
 
     const dossier = {
       dossierId: `DOSSIER-${detection.detectionId}`,

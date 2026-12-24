@@ -54,6 +54,7 @@ export interface VideoFaceDetectionResult {
 export interface DetectedFaceResult {
   boundingBox: { x: number; y: number; width: number; height: number };
   confidence: number;
+  faceQuality?: { blur_score: number; lighting_score: number; overall_quality: number };
 }
 
 export class AIService {
@@ -140,7 +141,8 @@ export class AIService {
     cameraId: string = 'CAM-04',
     cameraName: string = 'Live Investigator Station',
     cameraLocation: string = 'Command Center',
-    threshold: number = 0.65
+    threshold: number = 0.65,
+    includeCandidates: boolean = true
   ): Promise<{ facesDetected: number; detectedFaces: DetectedFaceResult[]; candidateMatches: CandidateMatchResult[] }> {
     const isOnline = await this.isServiceOnline();
 
@@ -155,6 +157,7 @@ export class AIService {
         formData.append('camera_location', cameraLocation);
         formData.append('min_confidence', String(threshold));
         formData.append('registered_data', JSON.stringify(registeredPersons));
+        formData.append('detect_only', String(!includeCandidates));
 
         const res = await fetch(`${AI_SERVICE_URL}/api/ai/process-frame`, {
           method: 'POST',
@@ -171,6 +174,7 @@ export class AIService {
             detectedFaces: data.detected_faces.map((face: any) => ({
               boundingBox: face.bounding_box,
               confidence: face.confidence,
+              faceQuality: face.face_quality,
             })),
             candidateMatches: data.candidate_matches,
           };
@@ -206,6 +210,7 @@ export class AIService {
         detectedFaces: (parsed.detected_faces || []).map((face: any) => ({
           boundingBox: face.bounding_box,
           confidence: face.confidence,
+          faceQuality: face.face_quality,
         })),
         candidateMatches: parsed.candidate_matches || []
       };

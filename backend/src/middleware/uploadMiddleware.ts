@@ -85,5 +85,13 @@ export const uploadVideoFile = multer({
 
 export const uploadLiveFrame = multer({
   storage: frameStorage,
-  limits: { fileSize: 10 * 1024 * 1024 } // 10 MB
+  limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 5, parts: 6, fieldSize: 20000 },
+  fileFilter: (_req, file, cb) => {
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)) {
+      const error = new Error('Choose a JPEG, PNG, or WebP camera frame.');
+      (error as any).status = 415;
+      return cb(error);
+    }
+    return cb(null, true);
+  }
 });

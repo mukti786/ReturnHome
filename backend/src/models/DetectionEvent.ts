@@ -13,6 +13,16 @@ export interface IDetectionEvent extends Document {
   cameraName?: string;
   videoJobId?: Types.ObjectId;
   sourceVideoId?: string;
+  cameraSessionId?: string;
+  manualCapture?: boolean;
+  detectedFaceCount?: number;
+  sessionTrackingIds?: string[];
+  capturedFaces?: Array<{
+    trackingId?: string;
+    boundingBox: { x: number; y: number; width: number; height: number };
+    confidence?: number;
+    faceQuality?: { blur_score?: number; lighting_score?: number; overall_quality?: number };
+  }>;
   sourceTimestamp: Date;
   processingTimestamp: Date;
   frameTimestamp?: string; // e.g. "00:03:15" for video
@@ -21,6 +31,8 @@ export interface IDetectionEvent extends Document {
   evidenceImageUrl?: string;
   evidenceStorageKey?: string;
   evidenceSha256?: string;
+  evidenceRemovedAt?: Date;
+  evidenceRemovedByName?: string;
   boundingBox?: {
     x: number;
     y: number;
@@ -67,6 +79,17 @@ const DetectionEventSchema: Schema = new Schema(
     cameraName: { type: String, maxlength: 200 },
     videoJobId: { type: Schema.Types.ObjectId, ref: 'VideoJob' },
     sourceVideoId: { type: String, maxlength: 100, index: true },
+    cameraSessionId: { type: String, maxlength: 100, index: true },
+    manualCapture: { type: Boolean, default: false, index: true },
+    detectedFaceCount: { type: Number, min: 0 },
+    sessionTrackingIds: [{ type: String, maxlength: 80 }],
+    capturedFaces: [{
+      trackingId: { type: String, maxlength: 80 },
+      boundingBox: { x: Number, y: Number, width: Number, height: Number, _id: false },
+      confidence: { type: Number, min: 0, max: 1 },
+      faceQuality: { blur_score: Number, lighting_score: Number, overall_quality: Number, _id: false },
+      _id: false
+    }],
     sourceTimestamp: { type: Date, required: true, index: true },
     processingTimestamp: { type: Date, required: true },
     frameTimestamp: { type: String, maxlength: 20 },
@@ -75,6 +98,8 @@ const DetectionEventSchema: Schema = new Schema(
     evidenceImageUrl: { type: String, maxlength: 1000 },
     evidenceStorageKey: { type: String, maxlength: 200 },
     evidenceSha256: { type: String, match: /^[a-f0-9]{64}$/i },
+    evidenceRemovedAt: Date,
+    evidenceRemovedByName: { type: String, maxlength: 160 },
     boundingBox: {
       x: Number,
       y: Number,

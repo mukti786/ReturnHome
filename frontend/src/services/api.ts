@@ -2,7 +2,7 @@ import {
   User, MissingPersonCase, CandidateMatch, TimelineEvent,
   AuditLogItem, DashboardStats, PublicReportItem, VideoJob,
   DetectionEvent, CameraFeed, SightingItem, NotificationItem,
-  UnifiedEvidenceItem
+  UnifiedEvidenceItem, CameraSessionRecord, CameraObservationRecord
 } from '../types';
 
 const API_BASE_URL = '/api';
@@ -249,6 +249,44 @@ export const apiService = {
     }>('/detections/live-frame', {
       method: 'POST',
       body: formData
+    });
+  },
+
+  async getCameraSessions() {
+    return fetchAPI<{ success: boolean; sessions: CameraSessionRecord[] }>('/camera-sessions');
+  },
+
+  async startCameraSession(payload: { cameraId: string; cameraName: string; cameraLocation: string; caseId?: string }) {
+    return fetchAPI<{ success: boolean; session: CameraSessionRecord }>('/camera-sessions', {
+      method: 'POST', body: JSON.stringify(payload)
+    });
+  },
+
+  async getCameraSession(sessionId: string) {
+    return fetchAPI<{ success: boolean; session: CameraSessionRecord; detections: DetectionEvent[]; observations: CameraObservationRecord[] }>(`/camera-sessions/${encodeURIComponent(sessionId)}`);
+  },
+
+  async saveCameraObservations(sessionId: string, observations: unknown[]) {
+    return fetchAPI<{ success: boolean; saved: number }>(`/camera-sessions/${encodeURIComponent(sessionId)}/observations`, {
+      method: 'PUT', body: JSON.stringify({ observations })
+    });
+  },
+
+  async updateCameraSession(sessionId: string, status: CameraSessionRecord['status']) {
+    return fetchAPI<{ success: boolean; session: CameraSessionRecord }>(`/camera-sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'PATCH', body: JSON.stringify({ status })
+    });
+  },
+
+  async captureCameraEvidence(sessionId: string, formData: FormData) {
+    return fetchAPI<{ success: boolean; detection: DetectionEvent; duplicate: boolean }>(`/camera-sessions/${encodeURIComponent(sessionId)}/evidence`, {
+      method: 'POST', body: formData
+    });
+  },
+
+  async removeCameraEvidence(sessionId: string, detectionId: string, reason: string) {
+    return fetchAPI<{ success: boolean; message: string }>(`/camera-sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(detectionId)}`, {
+      method: 'DELETE', body: JSON.stringify({ reason })
     });
   },
 

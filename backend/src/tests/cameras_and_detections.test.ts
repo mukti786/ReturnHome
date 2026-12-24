@@ -81,4 +81,20 @@ describe('Cameras & Live Detection Pipeline Tests', () => {
     const res = await request(app).get('/uploads/evidence/evd-video-private-f15.jpg');
     expect(res.status).toBe(404);
   });
+
+  it('requires authentication for camera session history and evidence capture', async () => {
+    expect((await request(app).get('/api/camera-sessions')).status).toBe(401);
+    expect((await request(app).post('/api/camera-sessions')).status).toBe(401);
+    expect((await request(app).post('/api/camera-sessions/test-session/evidence')).status).toBe(401);
+  });
+
+  it('requires authentication to change camera session state', async () => {
+    const res = await request(app).patch('/api/camera-sessions/test-session').send({ status: 'stopped' });
+    expect(res.status).toBe(401);
+  });
+
+  it('does not serve live camera evidence snapshots from the generic uploads path', async () => {
+    const res = await request(app).get('/uploads/evidence/live-frame-private.jpg');
+    expect(res.status).toBe(404);
+  });
 });

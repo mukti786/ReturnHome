@@ -1,5 +1,7 @@
 import {
   createVideoDetectionId,
+  createCameraCaptureDetectionId,
+  canTransitionCameraSession,
   canAccessCaseEvidence,
   canAccessVideoJob,
   formatVideoTimestamp,
@@ -37,6 +39,13 @@ describe('Video processing helpers', () => {
   it('creates the same event key when a video frame is retried', () => {
     expect(createVideoDetectionId('job-1', 150, 2)).toBe(createVideoDetectionId('job-1', 150, 2));
     expect(createVideoDetectionId('job-1', 150, 2)).not.toBe(createVideoDetectionId('job-1', 150, 3));
+  });
+
+  it('keeps camera snapshot keys idempotent and prevents resuming stopped sessions', () => {
+    expect(createCameraCaptureDetectionId('session-1', 'capture-12345678')).toBe(createCameraCaptureDetectionId('session-1', 'capture-12345678'));
+    expect(canTransitionCameraSession('active', 'paused')).toBe(true);
+    expect(canTransitionCameraSession('paused', 'active')).toBe(true);
+    expect(canTransitionCameraSession('stopped', 'active')).toBe(false);
   });
 
   it('rejects evidence filenames that try to escape the evidence directory', () => {
